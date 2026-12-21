@@ -69,7 +69,24 @@ impl OutputDevice {
             .max(min_channels_per_led(self.color_at, self.dimmer_at))
     }
 
-    /// The address frames go to.
+    /// The address frames go to when it needs no name lookup (empty, an IPv4 address, or one
+    /// with `:port`); `None` for a host name.
+    #[must_use]
+    pub fn literal_address(&self) -> Option<SocketAddr> {
+        let target = self.target.trim();
+        if target.is_empty() {
+            return Some(SocketAddr::from((BROADCAST, DEFAULT_PORT)));
+        }
+        if let Ok(ip) = target.parse::<Ipv4Addr>() {
+            return Some(SocketAddr::from((ip, DEFAULT_PORT)));
+        }
+        target
+            .parse::<SocketAddr>()
+            .ok()
+            .filter(SocketAddr::is_ipv4)
+    }
+
+    /// The address frames go to, looking up a host name (which may take a while).
     ///
     /// # Errors
     /// A sentence for the tab when the target is not an address or name that resolves.
@@ -229,6 +246,19 @@ mod tests {
         assert_eq!(d.address(), Ok("10.0.0.1:7000".parse().unwrap()));
         d.target = "not an address".into();
         assert!(d.address().is_err());
+        assert_eq!(d.literal_address(), None);
+        d.target = "node.local".into();
+        assert_eq!(d.literal_address(), None, "names need a lookup");
+        d.target = "192.168.2.255".into();
+        assert_eq!(
+            d.literal_address(),
+            Some("192.168.2.255:6454".parse().unwrap())
+        );
+        d.target = String::new();
+        assert_eq!(
+            d.literal_address(),
+            Some("255.255.255.255:6454".parse().unwrap())
+        );
     }
 
     #[test]

@@ -70,8 +70,6 @@ struct State {
     editing: Option<String>,
     /// Output devices and their sender, while any are enabled.
     outputs: Option<Outputs>,
-    /// Update rate the running outputs were started with.
-    outputs_fps: u32,
     /// The sender's local UDP port, so the Art-Net input skips the plugin's own frames.
     own_port: Arc<AtomicU16>,
     /// Name of the output device loaded in its editor.
@@ -155,39 +153,37 @@ impl State {
         self.running = None;
     }
 
-    /// Brings the output devices in line with the settings: recreated (and the sender
-    /// restarted) when they or the update rate changed. OpenRGB then reports the changed device
-    /// list through `on_controllers_changed`.
+    /// Brings the output devices in line with the settings, changing only the devices that
+    /// changed; the sender keeps running. OpenRGB then reports the changed device list through
+    /// `on_controllers_changed`.
     fn refresh_outputs(&mut self) {
         let Some(host) = self.host.clone() else {
             return;
         };
-        let same = self.outputs.as_ref().is_some_and(|o| {
-            o.runs(&self.settings.outputs) && self.outputs_fps == self.settings.max_fps
-        });
-        if same {
-            return;
-        }
-        // Old devices leave OpenRGB before new ones with the same serial arrive.
-        self.outputs = None;
         if !self.settings.outputs.iter().any(|o| o.enabled) {
+            // Dropping removes the devices from OpenRGB and stops sending.
+            self.outputs = None;
             self.update_ui([Update::text(out_tab::OUT_LIVE, "")]);
             return;
         }
-        let (outputs, problems) = Outputs::start(
-            &host,
-            &self.settings.outputs,
-            self.settings.max_fps,
-            self.own_port.clone(),
-        );
+        let problems = if let Some(outputs) = &mut self.outputs {
+            outputs.apply(&self.settings.outputs, self.settings.max_fps)
+        } else {
+            let (outputs, problems) = Outputs::start(
+                &host,
+                &self.settings.outputs,
+                self.settings.max_fps,
+                self.own_port.clone(),
+            );
+            self.outputs = Some(outputs);
+            problems
+        };
         for p in &problems {
             log(&host, LogLevel::Error, p);
         }
         if !problems.is_empty() {
             self.update_ui([Update::text(out_tab::OUT_STATUS, problems.join("\n"))]);
         }
-        self.outputs = Some(outputs);
-        self.outputs_fps = self.settings.max_fps;
     }
 
     /// Saves, recreates the output devices and redraws their list.
@@ -222,6 +218,34 @@ impl ArtnetPlugin {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Logs the settings that could not be read and keeps a copy of the stored JSON next to
+/// OpenRGB's configuration: the next save replaces the stored settings without them.
+fn report_unreadable_settings(host: &Host, stored: &serde_json::Value, problems: &[String]) {
+    let backup = host.config_dir().map(|dir| {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        dir.join(format!("{SETTINGS_KEY}-unreadable-{stamp}.json"))
+    });
+    let saved = backup.as_ref().and_then(|path| {
+        let text = serde_json::to_string_pretty(stored).ok()?;
+        std::fs::write(path, text).ok()?;
+        Some(path.display().to_string())
+    });
+    log(
+        host,
+        LogLevel::Warning,
+        &format!(
+            "Some settings could not be read and use their defaults ({}). {}",
+            problems.join("; "),
+            saved.map_or_else(
+                || "The stored settings could not be backed up.".to_owned(),
+                |path| format!("The stored settings were copied to {path}."),
+            )
+        ),
+    );
 }
 
 /// "Save && restart": the Input group.
@@ -279,13 +303,13 @@ impl Plugin for ArtnetPlugin {
     }
 
     fn load(&self, host: Host) {
-        let settings = host
-            .settings::<Settings>()
-            .unwrap_or_else(|e| {
-                log(&host, LogLevel::Warning, &format!("Settings reset: {e}"));
-                Settings::default()
-            })
-            .normalized();
+        let stored = host
+            .settings::<serde_json::Value>()
+            .unwrap_or(serde_json::Value::Null);
+        let (settings, problems) = Settings::from_stored(&stored);
+        if !problems.is_empty() {
+            report_unreadable_settings(&host, &stored, &problems);
+        }
         let mut state = self.state();
         state.host = Some(host);
         state.settings = settings;

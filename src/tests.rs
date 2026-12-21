@@ -18,6 +18,8 @@ struct Fake {
     removed: Mutex<Vec<u64>>,
     /// What every created device reports as its colours.
     device_colors: Mutex<Vec<u32>>,
+    /// Host ids of redescribed devices.
+    updated: Mutex<Vec<u64>>,
 }
 
 /// Host ids handed out for created devices: the rust id plus this.
@@ -47,7 +49,9 @@ impl Backend for FakeBackend {
             .push((rust_id, spec.to_owned()));
         Some(rust_id + HOST_ID_OFFSET)
     }
-    fn device_update(&self, _: u64, _: &str) {}
+    fn device_update(&self, id: u64, _: &str) {
+        self.0.updated.lock().unwrap().push(id);
+    }
     fn device_remove(&self, id: u64) {
         self.0.removed.lock().unwrap().push(id);
     }
@@ -382,6 +386,45 @@ fn output_devices_appear_in_openrgb_and_send_their_colours() {
     );
     assert_eq!(stored(&fake)["outputs"][0]["enabled"], false);
     plugin.unload();
+}
+
+/// Regression: any change to one output device recreated all of them (black, new handles).
+#[test]
+fn changing_one_output_leaves_the_others_and_updates_in_place() {
+    let (plugin, fake) = loaded();
+    let save = |values: Value| {
+        plugin.on_ui_event(event(
+            out_tab::OUT_SAVE,
+            "clicked",
+            &json!({"values": values}),
+        ));
+    };
+    let mut bar = par_values(16_999);
+    bar["out_name"] = json!("Bar");
+    save(par_values(16_999));
+    plugin.on_ui_event(event(out_tab::OUT_NEW, "clicked", &json!({})));
+    save(bar.clone());
+    assert_eq!(fake.created.lock().unwrap().len(), 2);
+
+    // A new universe for "Bar": redescribed in place, "Par" untouched, nothing removed.
+    bar["out_universe"] = json!(9);
+    plugin.on_ui_event(event(out_tab::OUTPUTS, "clicked", &json!({"key": "Bar"})));
+    save(bar);
+    assert_eq!(fake.created.lock().unwrap().len(), 2, "nothing recreated");
+    assert_eq!(*fake.removed.lock().unwrap(), Vec::<u64>::new());
+    let bar_id = fake.created.lock().unwrap()[1].0 + HOST_ID_OFFSET;
+    assert_eq!(*fake.updated.lock().unwrap(), [bar_id]);
+
+    // A new update rate changes no device.
+    plugin.on_ui_event(event(
+        form::SAVE,
+        "clicked",
+        &json!({"values": {"max_fps": 10}}),
+    ));
+    assert_eq!(fake.created.lock().unwrap().len(), 2);
+    assert_eq!(fake.updated.lock().unwrap().len(), 1);
+    plugin.unload();
+    assert_eq!(fake.removed.lock().unwrap().len(), 2, "unload removes both");
 }
 
 #[test]

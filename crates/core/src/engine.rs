@@ -7,7 +7,9 @@
 use crate::dmx::{DmxStore, Protocol, UniverseId};
 use crate::fixture::{Compiled, Rgb};
 use crate::input::Sink;
+use crate::problems::Problems;
 use crate::{artnet, e131};
+use std::collections::{BTreeMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -18,8 +20,6 @@ use std::time::{Duration, Instant};
 pub const MAX_FPS: u32 = 120;
 /// How often [`Output::status`] is called.
 const STATUS_EVERY: Duration = Duration::from_secs(1);
-/// Errors kept for the status; older ones drop off.
-const MAX_ERRORS: usize = 5;
 
 /// Art-Net input settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,8 +67,8 @@ pub struct UniverseStatus {
     pub id: UniverseId,
     /// Time since its latest frame
     pub age: Duration,
-    /// Channels 1-3
-    pub head: [u8; 3],
+    /// Channels 1-3; `None` for a universe no fixture uses (its data is not kept)
+    pub head: Option<[u8; 3]>,
 }
 
 /// What the engine is doing, for the tab.
@@ -86,15 +86,65 @@ pub struct Status {
     pub universes: Vec<UniverseStatus>,
 }
 
+/// Universes no fixture uses that the status lists (when they were last seen); more are
+/// counted as packets but not listed, so a flood of universes costs nothing.
+const MAX_OTHER_UNIVERSES: usize = 16;
+
+/// What has to be shown on the next frame.
+#[derive(Debug, Default, Clone, Copy)]
+struct Pending {
+    /// Every fixture (new fixtures).
+    all: bool,
+    /// Fixtures of these protocols (new data), indexed like [`Protocol::ALL`].
+    protocols: [bool; 2],
+}
+
+impl Pending {
+    fn any(self) -> bool {
+        self.all || self.protocols.iter().any(|p| *p)
+    }
+
+    fn covers(self, protocol: Protocol) -> bool {
+        self.all || self.protocols[protocol_index(protocol)]
+    }
+}
+
+fn protocol_index(protocol: Protocol) -> usize {
+    Protocol::ALL
+        .iter()
+        .position(|p| *p == protocol)
+        .unwrap_or(0)
+}
+
 struct State {
+    /// Frames the fixtures read.
     store: DmxStore,
+    /// Art-Net frames waiting for `ArtSync` (sync mode only).
+    staged: DmxStore,
+    /// Universes the fixtures read; only these are kept.
+    wanted: HashSet<UniverseId>,
+    /// Other universes that sent data, and when.
+    others: BTreeMap<UniverseId, Instant>,
     fixtures: Vec<Compiled>,
     /// Colours last written per fixture; `None` until the first write.
     written: Vec<Option<Vec<Rgb>>>,
-    /// New data (or new fixtures) not shown yet.
-    pending: bool,
+    pending: Pending,
     packets: u32,
-    errors: Vec<String>,
+    problems: Problems,
+}
+
+impl State {
+    fn set_fixtures(&mut self, fixtures: Vec<Compiled>) {
+        self.wanted = fixtures.iter().flat_map(Compiled::universe_ids).collect();
+        let wanted = &self.wanted;
+        self.store.retain(|id| wanted.contains(id));
+        self.staged.retain(|id| wanted.contains(id));
+        // A universe that just became used is no longer "not used by a fixture".
+        self.others.retain(|id, _| !wanted.contains(id));
+        self.written = vec![None; fixtures.len()];
+        self.fixtures = fixtures;
+        self.pending.all = true;
+    }
 }
 
 struct Shared {
@@ -109,40 +159,53 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn mark_pending(&self, state: &mut State) {
-        state.pending = true;
-        self.wake.notify_one();
-    }
-
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Stops the threads. Set under the lock, so the output thread cannot miss the wakeup
+    /// between checking the flag and going to sleep.
+    fn shut_down(&self) {
+        let state = self.lock();
+        self.stop.store(true, Ordering::Relaxed);
+        drop(state);
+        self.wake.notify_all();
     }
 }
 
 impl Sink for Shared {
     fn dmx(&self, id: UniverseId, data: &[u8]) {
+        let now = Instant::now();
         let mut state = self.lock();
-        state.store.set(id, data, Instant::now());
         state.packets = state.packets.saturating_add(1);
-        if !(self.wait_for_sync && id.protocol == Protocol::Artnet) {
-            self.mark_pending(&mut state);
+        if !state.wanted.contains(&id) {
+            if state.others.len() < MAX_OTHER_UNIVERSES || state.others.contains_key(&id) {
+                state.others.insert(id, now);
+            }
+            return;
         }
+        if self.wait_for_sync && id.protocol == Protocol::Artnet {
+            state.staged.set(id, data, now);
+            return;
+        }
+        state.store.set(id, data, now);
+        state.pending.protocols[protocol_index(id.protocol)] = true;
+        self.wake.notify_one();
     }
 
     fn sync(&self) {
         if self.wait_for_sync {
             let mut state = self.lock();
-            self.mark_pending(&mut state);
+            // What arrived before ArtSync is shown; what arrives after waits for the next one.
+            let State { store, staged, .. } = &mut *state;
+            store.absorb(staged);
+            state.pending.protocols[protocol_index(Protocol::Artnet)] = true;
+            self.wake.notify_one();
         }
     }
 
     fn error(&self, message: String) {
-        let mut state = self.lock();
-        if !state.errors.contains(&message) {
-            state.errors.push(message);
-            let excess = state.errors.len().saturating_sub(MAX_ERRORS);
-            state.errors.drain(..excess);
-        }
+        self.lock().problems.passing(message, Instant::now());
     }
 }
 
@@ -171,16 +234,20 @@ impl Engine {
         output: Box<dyn Output>,
         own_port: Arc<AtomicU16>,
     ) -> Self {
-        let written = vec![None; fixtures.len()];
+        let mut state = State {
+            store: DmxStore::default(),
+            staged: DmxStore::default(),
+            wanted: HashSet::new(),
+            others: BTreeMap::new(),
+            fixtures: Vec::new(),
+            written: Vec::new(),
+            pending: Pending::default(),
+            packets: 0,
+            problems: Problems::default(),
+        };
+        state.set_fixtures(fixtures);
         let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                store: DmxStore::default(),
-                fixtures,
-                written,
-                pending: true,
-                packets: 0,
-                errors: Vec::new(),
-            }),
+            state: Mutex::new(state),
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
             wait_for_sync: config.artnet.as_ref().is_some_and(|a| a.wait_for_sync),
@@ -218,11 +285,16 @@ impl Engine {
                     artnet::run(&socket, shared.as_ref(), &shared.stop, &own_port);
                 });
             }
-            Err(e) => self.shared.error(format!(
+            Err(e) => self.lasting(format!(
                 "Art-Net: cannot listen on UDP port {}: {e}",
                 config.port
             )),
         }
+    }
+
+    /// A problem that stays in the status as long as this engine runs.
+    fn lasting(&self, message: String) {
+        self.shared.lock().problems.lasting(message);
     }
 
     fn start_sacn(&mut self, config: &SacnConfig, listening: &mut Vec<String>) {
@@ -238,23 +310,21 @@ impl Engine {
                     e131::run(&mut receiver, shared.as_ref(), &shared.stop);
                 });
             }
-            Err(e) => self.shared.error(format!("sACN: cannot listen: {e}")),
+            Err(e) => self.lasting(format!("sACN: cannot listen: {e}")),
         }
     }
 
     fn spawn(&mut self, name: &str, body: impl FnOnce() + Send + 'static) {
         match std::thread::Builder::new().name(name.into()).spawn(body) {
             Ok(handle) => self.threads.push(handle),
-            Err(e) => self.shared.error(format!("Cannot start {name}: {e}")),
+            Err(e) => self.lasting(format!("Cannot start {name}: {e}")),
         }
     }
 
     /// Replaces the fixtures (after the device list changed) without reopening the inputs.
     pub fn set_fixtures(&self, fixtures: Vec<Compiled>) {
-        let mut state = self.shared.lock();
-        state.written = vec![None; fixtures.len()];
-        state.fixtures = fixtures;
-        self.shared.mark_pending(&mut state);
+        self.shared.lock().set_fixtures(fixtures);
+        self.shared.wake.notify_one();
     }
 
     #[cfg(test)]
@@ -265,8 +335,8 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
-        self.shared.wake.notify_all();
+        // The inputs notice within their poll interval (input::POLL).
+        self.shared.shut_down();
         for t in self.threads.drain(..) {
             // A panicked thread has nothing left to clean up.
             let _ = t.join();
@@ -276,7 +346,7 @@ impl Drop for Engine {
 
 /// Colours of the fixtures that changed since they were last written.
 fn take_frame(state: &mut State) -> Vec<(u64, u32, Vec<Rgb>)> {
-    state.pending = false;
+    let pending = std::mem::take(&mut state.pending);
     let State {
         store,
         fixtures,
@@ -286,6 +356,8 @@ fn take_frame(state: &mut State) -> Vec<(u64, u32, Vec<Rgb>)> {
     fixtures
         .iter()
         .zip(written.iter_mut())
+        // Only fixtures with news: sACN data must not show Art-Net fixtures before ArtSync.
+        .filter(|(f, _)| pending.covers(f.protocol()))
         .filter_map(|(f, last)| {
             let colors = f.map(store);
             (last.as_ref() != Some(&colors)).then(|| {
@@ -296,23 +368,36 @@ fn take_frame(state: &mut State) -> Vec<(u64, u32, Vec<Rgb>)> {
         .collect()
 }
 
+/// Universes no fixture uses leave the list after this long without data.
+const OTHER_UNIVERSE_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn status(state: &mut State, frames: u32, listening: &[String]) -> Status {
     let now = Instant::now();
+    state
+        .others
+        .retain(|_, at| now.saturating_duration_since(*at) < OTHER_UNIVERSE_TIMEOUT);
+    let mut universes: Vec<UniverseStatus> = state
+        .store
+        .universes()
+        .into_iter()
+        .map(|(id, at)| UniverseStatus {
+            id,
+            age: now.saturating_duration_since(at),
+            head: Some(state.store.head(id)),
+        })
+        .chain(state.others.iter().map(|(id, at)| UniverseStatus {
+            id: *id,
+            age: now.saturating_duration_since(*at),
+            head: None,
+        }))
+        .collect();
+    universes.sort_by_key(|u| u.id);
     Status {
         listening: listening.to_vec(),
-        errors: state.errors.clone(),
+        errors: state.problems.current(now),
         packets_per_second: std::mem::take(&mut state.packets),
         frames_per_second: frames,
-        universes: state
-            .store
-            .universes()
-            .into_iter()
-            .map(|(id, at)| UniverseStatus {
-                id,
-                age: now.saturating_duration_since(at),
-                head: state.store.head(id),
-            })
-            .collect(),
+        universes,
     }
 }
 
@@ -351,7 +436,7 @@ fn output_loop(
             continue;
         }
         let ready = last_frame.map_or(now, |t| t + frame);
-        if state.pending && now >= ready {
+        if state.pending.any() && now >= ready {
             let writes = take_frame(&mut state);
             drop(state);
             if !writes.is_empty() {
@@ -362,7 +447,7 @@ fn output_loop(
             state = shared.lock();
             continue;
         }
-        let wake = if state.pending {
+        let wake = if state.pending.any() {
             ready.min(next_status)
         } else {
             next_status
@@ -518,9 +603,110 @@ mod tests {
         );
     }
 
+    /// sACN data must not show Art-Net fixtures before ArtSync, and Art-Net data that comes
+    /// after ArtSync waits for the next one.
+    #[test]
+    fn sync_mode_is_not_triggered_by_sacn_or_late_frames() {
+        let sacn = UniverseId {
+            protocol: Protocol::Sacn,
+            universe: 1,
+        };
+        let s = Compiled::new(
+            &Fixture {
+                name: "s".into(),
+                protocol: Protocol::Sacn,
+                universes: vec![1],
+                ..Fixture::default()
+            },
+            Target {
+                device: 2,
+                start: 0,
+                leds: 1,
+            },
+        );
+        let (engine, rx) = start(true, vec![fixture("a", 1, 0, 1), s]);
+        next_writes(&rx); // initial black
+        engine.sink().dmx(ART0, &[5, 5, 5]);
+        engine.sink().dmx(sacn, &[7, 7, 7]);
+        assert_eq!(
+            next_writes(&rx),
+            [Call::Set(2, 0, vec![rgb(7, 7, 7)]), Call::Flush(2)],
+            "only the sACN fixture"
+        );
+        engine.sink().sync();
+        engine.sink().dmx(ART0, &[6, 6, 6]); // after ArtSync: next frame
+        assert_eq!(
+            next_writes(&rx),
+            [Call::Set(1, 0, vec![rgb(5, 5, 5)]), Call::Flush(1)]
+        );
+        engine.sink().sync();
+        assert_eq!(
+            next_writes(&rx),
+            [Call::Set(1, 0, vec![rgb(6, 6, 6)]), Call::Flush(1)]
+        );
+    }
+
+    /// A flood of universes no fixture uses keeps no data and lists at most a few.
+    #[test]
+    fn unused_universes_are_listed_but_not_kept() {
+        let (engine, rx) = start(false, vec![fixture("a", 1, 0, 1)]);
+        for universe in 100..1100 {
+            engine.sink().dmx(
+                UniverseId {
+                    protocol: Protocol::Artnet,
+                    universe,
+                },
+                &[1; 512],
+            );
+        }
+        engine.sink().dmx(ART0, &[4, 4, 4]);
+        // A report from before the last packet may come first.
+        let status = loop {
+            if let Call::Status(s) = rx.recv_timeout(Duration::from_secs(3)).unwrap()
+                && s.universes.first().is_some_and(|u| u.id == ART0)
+            {
+                break s;
+            }
+        };
+        assert_eq!(status.universes.len(), 1 + MAX_OTHER_UNIVERSES);
+        assert_eq!(status.universes[0].head, Some([4, 4, 4]));
+        assert!(status.universes[1..].iter().all(|u| u.head.is_none()));
+        assert_eq!(engine.shared.lock().store.universes().len(), 1);
+    }
+
+    /// Stopping runs on OpenRGB's GUI thread: it must not hang it noticeably.
+    /// Regression: at startup the fixtures' devices may not exist yet, so their universes were
+    /// first seen as unused, and stayed listed twice once the fixtures arrived.
+    #[test]
+    fn a_universe_that_becomes_used_is_listed_once() {
+        let (engine, rx) = start(false, Vec::new());
+        engine.sink().dmx(ART0, &[1, 1, 1]);
+        engine.set_fixtures(vec![fixture("a", 1, 0, 1)]);
+        engine.sink().dmx(ART0, &[2, 2, 2]);
+        let status = loop {
+            if let Call::Status(s) = rx.recv_timeout(Duration::from_secs(3)).unwrap()
+                && s.universes.iter().any(|u| u.head.is_some())
+            {
+                break s;
+            }
+        };
+        assert_eq!(status.universes.len(), 1, "{:?}", status.universes);
+        assert_eq!(status.universes[0].head, Some([2, 2, 2]));
+    }
+
+    #[test]
+    fn stopping_takes_about_one_poll_interval_at_most() {
+        let (engine, rx) = start(true, Vec::new()); // with an Art-Net input
+        let _ = rx.recv_timeout(Duration::from_secs(3));
+        let started = Instant::now();
+        drop(engine);
+        let took = started.elapsed();
+        assert!(took < crate::input::POLL * 3, "stopping took {took:?}");
+    }
+
     #[test]
     fn status_counts_packets_and_lists_universes() {
-        let (engine, rx) = start(false, Vec::new());
+        let (engine, rx) = start(false, vec![fixture("a", 1, 0, 1)]);
         engine.sink().dmx(ART0, &[1, 2, 3]);
         engine.sink().dmx(ART0, &[1, 2, 4]);
         engine.sink().error("boom".into());
@@ -538,12 +724,12 @@ mod tests {
         assert_eq!(packets, 2);
         assert_eq!(status.errors, ["boom"]);
         assert_eq!(status.universes[0].id, ART0);
-        assert_eq!(status.universes[0].head, [1, 2, 4]);
+        assert_eq!(status.universes[0].head, Some([1, 2, 4]));
     }
 
     #[test]
     fn new_fixtures_are_written_without_new_data() {
-        let (engine, rx) = start(false, Vec::new());
+        let (engine, rx) = start(false, vec![fixture("old", 9, 0, 1)]);
         engine.sink().dmx(ART0, &[3, 2, 1]);
         engine.set_fixtures(vec![fixture("a", 4, 2, 1)]);
         let calls = next_writes(&rx);

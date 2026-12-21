@@ -11,6 +11,7 @@ pub mod engine;
 pub mod fixture;
 pub mod input;
 pub mod output;
+pub mod problems;
 pub mod sender;
 
 pub use dmx::{Protocol, UniverseId};

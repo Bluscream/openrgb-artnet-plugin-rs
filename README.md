@@ -43,7 +43,11 @@ Regenerate with `pwsh tools/screenshots.ps1 -ExtraPlugins <path to openrgb_kitch
   `ArtSync`; sACN on UDP 5568, joining the universes your sACN fixtures use (multicast and
   unicast; priorities, sequence numbers, merging and E1.31 synchronisation are handled by the
   [`sacn`](https://crates.io/crates/sacn) crate). Both sockets use address reuse, so other DMX
-  software on the PC keeps receiving too.
+  software on the PC can listen on the same ports. On Windows that shares broadcast and
+  multicast traffic only: Art-Net sent *unicast* to this PC reaches just one of the programs
+  listening, so point the sender at broadcast, or keep one Art-Net receiver per PC. Only the
+  universes your fixtures use are kept; others are listed in the live monitor (up to 16) but
+  their data is dropped.
 - **Fixtures**: a device or one of its zones, a protocol, one or more universes (channel 513 is
   channel 1 of the second), a first channel, a colour order (RGB, RBG, GRB, GBR, BRG, BGR) and
   a mapping:
@@ -67,12 +71,18 @@ Regenerate with `pwsh tools/screenshots.ps1 -ExtraPlugins <path to openrgb_kitch
 
 ### Output devices ("DMX out")
 
-- Each one has a name, a number of LEDs (one per fixture or pixel), a target (an IP address or
-  host name, optionally `:port`; empty for broadcast), a universe and a first channel, and the
+- Each one has a name, a number of LEDs (one per fixture or pixel), a target, a universe and a
+  first channel, and the
   same channel layout as fixtures: channels per LED, colour position, an optional dimmer channel
   (sent at full) and a value for the remaining channels (shutter, strobe: often 255 opens the
   shutter). The grandMA2-style Dimmer, R, G, B, Shutter par is 5 per LED, colour from 2,
   dimmer at 1, other channels 255.
+- The target is the node's IP address (best), your network's broadcast address (e.g.
+  `192.168.2.255`), or a host name, each optionally with `:port`. Host names are looked up in
+  the background and retried every 15 seconds until they resolve; IP addresses are used at
+  once. An empty target sends to `255.255.255.255`, which Windows puts out on one network
+  adapter only (possibly a VPN's): prefer the node's address or your network's broadcast
+  address.
 - Channels past 512 continue in the next universe. Devices sending to the same target and
   universe share one frame, so two pars on one universe do not blank each other.
 - Frames go out when the colours change (at most *Most updates* per second) and again every

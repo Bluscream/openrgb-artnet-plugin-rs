@@ -5,8 +5,10 @@ use std::io;
 use std::time::Duration;
 
 /// How long a receive call blocks before the receiver checks whether it should stop. Sockets
-/// have no way to be woken from another thread, so this bounds how long stopping takes.
-pub const POLL: Duration = Duration::from_millis(250);
+/// have no way to be woken from another thread, so this bounds how long stopping takes, and
+/// stopping happens on OpenRGB's GUI thread: kept short (20 idle wakeups a second cost
+/// nothing measurable).
+pub const POLL: Duration = Duration::from_millis(50);
 
 /// Receives what the inputs hear. Called from the receiver threads.
 pub trait Sink: Send + Sync {

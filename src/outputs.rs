@@ -77,16 +77,27 @@ pub fn status_text(status: &SendStatus) -> String {
     text
 }
 
+/// An output device that is in OpenRGB.
+struct Live {
+    config: OutputDevice,
+    device: Device,
+}
+
+/// Whether two outputs describe the same OpenRGB device (name, LEDs, description).
+fn same_spec(a: &OutputDevice, b: &OutputDevice) -> bool {
+    serde_json::to_value(spec(a)).ok() == serde_json::to_value(spec(b)).ok()
+}
+
 /// The running output side: the sender and the devices feeding it.
 pub struct Outputs {
-    running: Vec<OutputDevice>,
+    host: Host,
     // Dropped before the sender (field order), so no handler outlives it.
-    _devices: Vec<Device>,
-    _sender: Sender,
+    live: Vec<Live>,
+    sender: Sender,
 }
 
 impl Outputs {
-    /// Creates the devices of the enabled `outputs` and starts sending. Devices OpenRGB
+    /// Starts sending and creates the devices of the enabled `outputs`. Devices OpenRGB
     /// refuses are reported in the returned problems.
     pub fn start(
         host: &Host,
@@ -98,35 +109,51 @@ impl Outputs {
         let report: Report = Box::new(move |status| {
             report_host.update_ui(&Update::text(out_tab::OUT_LIVE, status_text(status)));
         });
-        let sender = Sender::start(outputs, max_fps, own_port, report);
-        let mut problems = Vec::new();
-        let devices = outputs
-            .iter()
-            .filter(|o| o.enabled)
-            .filter_map(|o| {
-                let handler = Arc::new(Handler {
-                    colors: sender.colors(),
-                    name: o.name.clone(),
-                });
-                host.create_device(&spec(o), handler)
-                    .map_err(|e| problems.push(format!("\"{}\": {e}", o.name)))
-                    .ok()
-            })
-            .collect();
-        let running = outputs.iter().filter(|o| o.enabled).cloned().collect();
-        (
-            Self {
-                running,
-                _devices: devices,
-                _sender: sender,
-            },
-            problems,
-        )
+        let mut this = Self {
+            host: host.clone(),
+            live: Vec::new(),
+            sender: Sender::start(&[], max_fps, own_port, report),
+        };
+        let problems = this.apply(outputs, max_fps);
+        (this, problems)
     }
 
-    /// Whether these are the outputs running now (nothing to restart).
-    pub fn runs(&self, outputs: &[OutputDevice]) -> bool {
-        self.running.iter().eq(outputs.iter().filter(|o| o.enabled))
+    /// Brings the devices in line with `outputs`, touching only what changed: removed or
+    /// disabled outputs leave OpenRGB, changed ones are redescribed in place (keeping their
+    /// colours), new or renamed ones are created. Returns the devices OpenRGB refused.
+    pub fn apply(&mut self, outputs: &[OutputDevice], max_fps: u32) -> Vec<String> {
+        let enabled: Vec<&OutputDevice> = outputs.iter().filter(|o| o.enabled).collect();
+        self.sender.reconfigure(outputs, max_fps);
+        self.live
+            .retain(|l| enabled.iter().any(|o| o.name == l.config.name));
+        let mut problems = Vec::new();
+        for o in enabled {
+            if let Some(l) = self.live.iter_mut().find(|l| l.config.name == o.name) {
+                if !same_spec(&l.config, o) {
+                    l.device.update(&spec(o));
+                    // OpenRGB resets a redescribed device's colours: show what is being sent.
+                    if let Some(colors) = self.sender.colors().get(&o.name) {
+                        let colors: Vec<Color> =
+                            colors.iter().map(|c| Color::new(c.r, c.g, c.b)).collect();
+                        l.device.set_colors(&colors);
+                    }
+                }
+                l.config = o.clone();
+                continue;
+            }
+            let handler = Arc::new(Handler {
+                colors: self.sender.colors(),
+                name: o.name.clone(),
+            });
+            match self.host.create_device(&spec(o), handler) {
+                Ok(device) => self.live.push(Live {
+                    config: o.clone(),
+                    device,
+                }),
+                Err(e) => problems.push(format!("\"{}\": {e}", o.name)),
+            }
+        }
+        problems
     }
 }
 

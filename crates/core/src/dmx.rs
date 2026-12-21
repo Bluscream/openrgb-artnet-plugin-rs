@@ -111,6 +111,22 @@ impl DmxStore {
             .map_or(0, |f| f.data[offset])
     }
 
+    /// Keeps only the universes `keep` accepts.
+    pub fn retain(&mut self, mut keep: impl FnMut(&UniverseId) -> bool) {
+        self.frames.retain(|id, _| keep(id));
+    }
+
+    /// Takes over every frame of `other` (newer data replaces older), leaving it empty.
+    pub fn absorb(&mut self, other: &mut Self) {
+        self.frames.extend(other.frames.drain());
+    }
+
+    /// Whether nothing was received.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
     /// Every universe that has sent data, with the time of its latest frame, sorted.
     #[must_use]
     pub fn universes(&self) -> Vec<(UniverseId, Instant)> {
@@ -195,6 +211,22 @@ mod tests {
             1,
             "long frames are cut"
         );
+    }
+
+    #[test]
+    fn retain_and_absorb() {
+        let now = Instant::now();
+        let mut main = DmxStore::default();
+        main.set(ART0, &[1], now);
+        main.set(ART1, &[1], now);
+        main.retain(|id| *id == ART0);
+        assert_eq!(main.universes().len(), 1);
+
+        let mut staged = DmxStore::default();
+        staged.set(ART0, &[9], now);
+        main.absorb(&mut staged);
+        assert!(staged.is_empty());
+        assert_eq!(main.head::<1>(ART0), [9]);
     }
 
     #[test]

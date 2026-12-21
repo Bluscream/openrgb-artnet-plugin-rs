@@ -529,7 +529,10 @@ pub fn live(status: &Status) -> Vec<Update> {
                 u.id.protocol.label().to_owned(),
                 u.id.universe.to_string(),
                 age_text(u.age),
-                format!("{} {} {}", u.head[0], u.head[1], u.head[2]),
+                u.head.map_or_else(
+                    || "not used by a fixture".to_owned(),
+                    |h| format!("{} {} {}", h[0], h[1], h[2]),
+                ),
             ],
             tooltip: String::new(),
         })

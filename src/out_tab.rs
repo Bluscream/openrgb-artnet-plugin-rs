@@ -52,8 +52,10 @@ fn editor() -> Item {
             text(
                 OUT_TARGET,
                 "Send to",
-                "broadcast (or the node's IP address)",
-                "IP address or host name of the Art-Net node, optionally with :port",
+                "the node's IP address, or e.g. 192.168.2.255",
+                "IP address or host name of the Art-Net node, or your network's broadcast \
+                 address, optionally with :port. Empty sends to 255.255.255.255, which Windows \
+                 puts out on one network adapter only.",
             ),
             int(
                 OUT_UNIVERSE,

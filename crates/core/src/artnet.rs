@@ -66,8 +66,11 @@ pub fn bind(port: u16) -> io::Result<UdpSocket> {
 /// port `own` (this plugin's own sender, whose broadcasts come back to this PC; 0 for none)
 /// are skipped.
 pub fn run(socket: &UdpSocket, sink: &dyn Sink, stop: &AtomicBool, own: &AtomicU16) {
-    // Largest ArtDmx: 18-byte header + 512 channels.
-    let mut buf = [0u8; 1024];
+    // The largest UDP payload: Windows fails a receive (WSAEMSGSIZE) instead of truncating
+    // when a datagram does not fit, and an ArtDmx is only 530 bytes, but anyone on the network
+    // may send more.
+    let mut buf = vec![0u8; MAX_DATAGRAM];
+    let mut last_error = String::new();
     while !stop.load(Ordering::Relaxed) {
         match socket.recv_from(&mut buf) {
             Ok((_, from)) if is_own(from, own) => {}
@@ -85,13 +88,24 @@ pub fn run(socket: &UdpSocket, sink: &dyn Sink, stop: &AtomicBool, own: &AtomicU
             Err(e) if is_timeout(&e) => {}
             // Windows reports ICMP "port unreachable" for earlier sends as a receive error.
             Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+            // Anything else (a network change, an oversized datagram) is reported once per kind
+            // and the socket kept: giving up would end the input until OpenRGB restarts.
             Err(e) => {
-                sink.error(format!("Art-Net: {e}"));
-                return;
+                let message = format!("Art-Net: {e}");
+                if message != last_error {
+                    sink.error(message.clone());
+                    last_error = message;
+                }
+                std::thread::sleep(ERROR_BACKOFF);
             }
         }
     }
 }
+
+/// The largest UDP payload over IPv4.
+const MAX_DATAGRAM: usize = 65_507;
+/// Pause after an unexpected receive error, so a persistent one does not spin.
+const ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Whether a datagram came from this plugin's own sender: from its local port and from an
 /// address of this PC (one this PC can bind to).
@@ -151,6 +165,47 @@ pub(crate) mod tests {
                 data: vec![9, 8]
             })
         );
+    }
+
+    /// Regression: a datagram larger than the old 1 KB buffer ended the input for good.
+    #[test]
+    fn oversized_datagrams_do_not_stop_the_input() {
+        use crate::dmx::UniverseId;
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Seen(Mutex<Vec<(UniverseId, Vec<u8>)>>, Mutex<Vec<String>>);
+        impl Sink for Seen {
+            fn dmx(&self, id: UniverseId, data: &[u8]) {
+                self.0.lock().unwrap().push((id, data.to_vec()));
+            }
+            fn sync(&self) {}
+            fn error(&self, message: String) {
+                self.1.lock().unwrap().push(message);
+            }
+        }
+
+        let socket = bind(0).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(Seen::default());
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let input = {
+            let (seen, stop) = (seen.clone(), stop.clone());
+            std::thread::spawn(move || run(&socket, seen.as_ref(), &stop, &AtomicU16::new(0)))
+        };
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.send_to(&[0u8; 4000], ("127.0.0.1", port)).unwrap();
+        tx.send_to(&art_dmx(7, &[1, 2]), ("127.0.0.1", port))
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while seen.0.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        stop.store(true, Ordering::Relaxed);
+        input.join().unwrap();
+        let frames = seen.0.lock().unwrap();
+        assert_eq!(frames.len(), 1, "the frame after the big datagram arrives");
+        assert_eq!(frames[0].1, [1, 2]);
     }
 
     #[test]

@@ -309,6 +309,22 @@ impl Compiled {
             .collect()
     }
 
+    /// The protocol the fixture listens to.
+    #[must_use]
+    pub fn protocol(&self) -> Protocol {
+        self.protocol
+    }
+
+    /// The universes the fixture reads.
+    pub fn universe_ids(&self) -> impl Iterator<Item = crate::dmx::UniverseId> + '_ {
+        self.universes
+            .iter()
+            .map(|&universe| crate::dmx::UniverseId {
+                protocol: self.protocol,
+                universe,
+            })
+    }
+
     /// Highest channel used, dimmers included (0 for none).
     #[must_use]
     pub fn last_channel(&self) -> u32 {

@@ -4,12 +4,21 @@ use artnet_core::engine::MAX_FPS;
 use artnet_core::fixture::min_channels_per_led;
 use artnet_core::{ArtnetConfig, Config, Fixture, OutputDevice, Protocol, SacnConfig, artnet};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 
 const DEFAULT_FPS: u32 = 30;
 /// Most LEDs an output device can have: 32 universes of RGB pixels.
 pub const MAX_OUTPUT_LEDS: u32 = 170 * 32;
+/// Highest channel a layout may start at or use: the last channel of 64 universes.
+const MAX_CHANNEL: u32 = 512 * 64;
+/// Most channels one LED can take: a whole universe.
+const MAX_PER_LED: u32 = 512;
+/// Most universes one fixture may list.
+const MAX_UNIVERSES: usize = 64;
+/// Most entries of a custom patch.
+const MAX_PIXELS: usize = 16_384;
 
 // Each bool is an independent checkbox of the tab, stored as a JSON boolean; enums would only
 // rename them and change the stored format.
@@ -165,6 +174,46 @@ fn unique_names<T: Named>(list: Vec<T>) -> Vec<T> {
     out
 }
 
+/// The readable entries of a stored list; the others are named in `problems`.
+fn items<T: serde::de::DeserializeOwned>(
+    value: Option<&Value>,
+    what: &str,
+    problems: &mut Vec<String>,
+) -> Vec<T> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let Some(list) = value.as_array() else {
+        problems.push(format!("{what}: not a list"));
+        return Vec::new();
+    };
+    list.iter()
+        .enumerate()
+        .filter_map(|(i, v)| {
+            serde_json::from_value(v.clone())
+                .map_err(|e| problems.push(format!("{what}[{i}]: {e}")))
+                .ok()
+        })
+        .collect()
+}
+
+/// A channel layout within bounds: first channel 1-[`MAX_CHANNEL`], colour position
+/// 1-[`MAX_PER_LED`]-2, dimmer position 1-[`MAX_PER_LED`] (0 for none), channels per LED up to
+/// [`MAX_PER_LED`] and at least what the positions need.
+fn layout(
+    start: u32,
+    per_led: u32,
+    color_at: u32,
+    dimmer_at: Option<u32>,
+) -> (u32, u32, u32, Option<u32>) {
+    let color_at = color_at.clamp(1, MAX_PER_LED - 2);
+    let dimmer_at = dimmer_at.filter(|d| (1..=MAX_PER_LED).contains(d));
+    let per_led = per_led
+        .min(MAX_PER_LED)
+        .max(min_channels_per_led(color_at, dimmer_at));
+    (start.clamp(1, MAX_CHANNEL), per_led, color_at, dimmer_at)
+}
+
 /// Universes as the tab shows them: `0, 1`.
 pub fn universes_text(universes: &[u16]) -> String {
     universes
@@ -196,25 +245,70 @@ impl Settings {
             if universes.is_empty() {
                 universes.push(f.protocol.default_universe());
             }
+            universes.truncate(MAX_UNIVERSES);
             f.universes = universes;
-            f.dmx_start = f.dmx_start.max(1);
-            f.color_at = f.color_at.max(1);
-            f.dimmer_at = f.dimmer_at.filter(|d| *d > 0);
-            f.channels_per_led = f
-                .channels_per_led
-                .max(min_channels_per_led(f.color_at, f.dimmer_at));
+            let (start, per_led, color, dimmer) =
+                layout(f.dmx_start, f.channels_per_led, f.color_at, f.dimmer_at);
+            (f.dmx_start, f.channels_per_led, f.color_at, f.dimmer_at) =
+                (start, per_led, color, dimmer);
+            f.pixels.truncate(MAX_PIXELS);
+            f.pixels.retain(|p| {
+                p.channels
+                    .iter()
+                    .chain(p.dimmer.iter())
+                    .all(|c| (1..=MAX_CHANNEL).contains(c))
+            });
         }
         self.outputs = unique_names(std::mem::take(&mut self.outputs));
         for o in &mut self.outputs {
             trim_in_place(&mut o.target);
             o.leds = o.leds.clamp(1, MAX_OUTPUT_LEDS);
             o.universe = o.universe.min(Protocol::Artnet.max_universe());
-            o.dmx_start = o.dmx_start.max(1);
-            o.color_at = o.color_at.max(1);
-            o.dimmer_at = o.dimmer_at.filter(|d| *d > 0);
-            o.channels_per_led = o.stride();
+            let (start, per_led, color, dimmer) =
+                layout(o.dmx_start, o.channels_per_led, o.color_at, o.dimmer_at);
+            (o.dmx_start, o.channels_per_led, o.color_at, o.dimmer_at) =
+                (start, per_led, color, dimmer);
         }
         self
+    }
+
+    /// Reads stored settings field by field: a field (or one fixture or output device) that
+    /// does not fit keeps its default and is named in the returned problems, instead of the
+    /// whole settings falling back to the defaults.
+    pub fn from_stored(value: &Value) -> (Self, Vec<String>) {
+        let mut s = Self::default();
+        let mut problems = Vec::new();
+        let Some(map) = value.as_object() else {
+            if !value.is_null() {
+                problems.push("the settings are not a JSON object".to_owned());
+            }
+            return (s, problems);
+        };
+        macro_rules! field {
+            ($($name:ident),*) => {$(
+                if let Some(v) = map.get(stringify!($name)) {
+                    match serde_json::from_value(v.clone()) {
+                        Ok(x) => s.$name = x,
+                        Err(e) => problems.push(format!("{}: {e}", stringify!($name))),
+                    }
+                }
+            )*};
+        }
+        field!(
+            active,
+            artnet,
+            artnet_port,
+            artnet_sync,
+            sacn,
+            sacn_interface,
+            max_fps,
+            tab_columns,
+            tab_rows,
+            out_columns
+        );
+        s.fixtures = items(map.get("fixtures"), "fixtures", &mut problems);
+        s.outputs = items(map.get("outputs"), "outputs", &mut problems);
+        (s.normalized(), problems)
     }
 
     pub fn fixture(&self, name: &str) -> Option<&Fixture> {
@@ -358,6 +452,62 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<Settings>(json!({})).unwrap(),
             Settings::default()
+        );
+    }
+
+    /// Regression: one unreadable field used to reset every setting, and the next save
+    /// overwrote the user's fixtures.
+    #[test]
+    fn one_bad_field_or_entry_keeps_the_rest() {
+        let (s, problems) = Settings::from_stored(&json!({
+            "max_fps": "fast",
+            "artnet_sync": true,
+            "fixtures": [{"name": "Good", "dmx_start": 7}, {"name": "Bad", "dmx_start": "x"}],
+            "outputs": [{"name": "Par", "leds": 2}]
+        }));
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].starts_with("max_fps:"));
+        assert!(problems[1].starts_with("fixtures[1]:"));
+        assert_eq!(s.max_fps, Settings::default().max_fps);
+        assert!(s.artnet_sync);
+        assert_eq!(s.fixtures.len(), 1);
+        assert_eq!(s.fixtures[0].dmx_start, 7);
+        assert_eq!(s.outputs[0].leds, 2);
+        assert_eq!(
+            Settings::from_stored(&Value::Null),
+            (Settings::default(), vec![])
+        );
+        assert_eq!(Settings::from_stored(&json!(5)).1.len(), 1);
+    }
+
+    /// Regression: huge hand-edited layouts made every frame enormous.
+    #[test]
+    fn layouts_are_capped() {
+        let (s, _) = Settings::from_stored(&json!({
+            "fixtures": [{"name": "F", "channels_per_led": 4_294_967_295u32, "color_at": 9999,
+                          "dimmer_at": 9999, "dmx_start": 4_000_000_000u32,
+                          "universes": (0..100).collect::<Vec<u16>>(),
+                          "pixels": [{"led": 0, "channels": [1, 2, 3]},
+                                     {"led": 1, "channels": [0, 2, 3]},
+                                     {"led": 2, "channels": [1, 2, 99999]}]}],
+            "outputs": [{"name": "O", "channels_per_led": 4_294_967_295u32, "leds": 1_000_000,
+                         "dmx_start": 4_000_000_000u32}]
+        }));
+        let f = &s.fixtures[0];
+        assert_eq!(
+            (f.channels_per_led, f.color_at, f.dimmer_at, f.dmx_start),
+            (512, 510, None, 512 * 64)
+        );
+        assert_eq!(f.universes.len(), 64);
+        assert_eq!(
+            f.pixels.len(),
+            1,
+            "channels 0 and past the last are dropped"
+        );
+        let o = &s.outputs[0];
+        assert_eq!(
+            (o.channels_per_led, o.leds, o.dmx_start),
+            (512, MAX_OUTPUT_LEDS, 512 * 64)
         );
     }
 
