@@ -10,12 +10,16 @@ pub mod e131;
 pub mod engine;
 pub mod fixture;
 pub mod input;
+#[cfg(feature = "output")]
 pub mod output;
 pub mod problems;
+#[cfg(feature = "output")]
 pub mod sender;
 
 pub use dmx::{Protocol, UniverseId};
 pub use engine::{ArtnetConfig, Config, Engine, Output, SacnConfig, Status};
 pub use fixture::{ColorOrder, Compiled, Fixture, Mapping, Pixel, Rgb, Target};
+#[cfg(feature = "output")]
 pub use output::OutputDevice;
+#[cfg(feature = "output")]
 pub use sender::{SendStatus, Sender};

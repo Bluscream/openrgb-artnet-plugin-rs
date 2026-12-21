@@ -31,8 +31,9 @@ jobs:
         env:
           QMAKE: ${{ env.QT_ROOT_DIR }}/bin/qmake
         run: |
-          cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --workspace --all-targets --no-default-features -- -D warnings
           cargo build --release
       - uses: actions/upload-artifact@v4
         with:

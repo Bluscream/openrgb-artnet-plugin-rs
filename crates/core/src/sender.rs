@@ -12,11 +12,12 @@
 use crate::dmx::UNIVERSE_SIZE;
 use crate::engine::MAX_FPS;
 use crate::fixture::Rgb;
+use crate::input::OwnPort;
 use crate::output::{OutputDevice, Universes, art_dmx};
 use crate::problems::Problems;
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -166,7 +167,7 @@ impl Colors {
 pub struct Sender {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
-    port: Arc<AtomicU16>,
+    port: OwnPort,
 }
 
 impl std::fmt::Debug for Sender {
@@ -179,12 +180,7 @@ impl Sender {
     /// Starts sending for the enabled `devices` (black until colours arrive). `port` receives
     /// the local UDP port frames leave from, so the Art-Net input can skip its own frames.
     #[must_use]
-    pub fn start(
-        devices: &[OutputDevice],
-        max_fps: u32,
-        port: Arc<AtomicU16>,
-        report: Report,
-    ) -> Self {
+    pub fn start(devices: &[OutputDevice], max_fps: u32, port: OwnPort, report: Report) -> Self {
         let mut problems = Problems::default();
         let (devices, lookups) = build(devices, &mut Vec::new(), &mut problems);
         let shared = Arc::new(Shared {
@@ -268,7 +264,7 @@ impl Drop for Sender {
             // A panicked thread has nothing left to clean up.
             let _ = t.join();
         }
-        self.port.store(0, Ordering::Relaxed);
+        self.port.set(0);
     }
 }
 
@@ -353,7 +349,7 @@ fn open_socket() -> std::io::Result<UdpSocket> {
     Ok(socket)
 }
 
-fn run(shared: &Shared, port: &AtomicU16, mut report: Report) {
+fn run(shared: &Shared, port: &OwnPort, mut report: Report) {
     let socket = match open_socket() {
         Ok(s) => s,
         Err(e) => {
@@ -371,7 +367,7 @@ fn run(shared: &Shared, port: &AtomicU16, mut report: Report) {
         }
     };
     if let Ok(local) = socket.local_addr() {
-        port.store(local.port(), Ordering::Relaxed);
+        port.set(local.port());
     }
     let mut sequence: BTreeMap<(SocketAddr, u16), u8> = BTreeMap::new();
     let mut last_send: Option<Instant> = None;
@@ -474,8 +470,8 @@ mod tests {
         }
     }
 
-    fn start(devices: &[OutputDevice]) -> (Sender, Arc<AtomicU16>, mpsc::Receiver<SendStatus>) {
-        let own = Arc::new(AtomicU16::new(0));
+    fn start(devices: &[OutputDevice]) -> (Sender, OwnPort, mpsc::Receiver<SendStatus>) {
+        let own = OwnPort::default();
         let (tx, statuses) = mpsc::channel();
         let sender = Sender::start(
             devices,
@@ -499,11 +495,11 @@ mod tests {
         sender.colors().set("b", &[Rgb { r: 4, g: 5, b: 6 }]);
         sender.colors().set("unknown", &[Rgb { r: 9, g: 9, b: 9 }]);
         wait_for(&rx, &[1, 2, 3, 4, 5, 6]);
-        assert_ne!(own.load(Ordering::Relaxed), 0, "own port published");
+        assert_ne!(own.get(), 0, "own port published");
         let status = statuses.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(status.errors, Vec::<String>::new());
         drop(sender);
-        assert_eq!(own.load(Ordering::Relaxed), 0);
+        assert_eq!(own.get(), 0);
     }
 
     #[test]

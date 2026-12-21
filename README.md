@@ -154,8 +154,13 @@ QMAKE=/path/to/Qt/6.8.3/<kit>/bin/qmake cargo build --release
 
 The plugin is `target/release/openrgb_artnet_plugin.dll` (Linux: `libopenrgb_artnet_plugin.so`).
 
+"DMX out" is the cargo feature `dmx-out`, on by default. For a plugin that only receives DMX,
+build with `--no-default-features`: the output devices, the sender, the "DMX out" page and the
+filter for the plugin's own frames are left out, and the tab shows the "DMX in" page alone.
+Output devices stored by a full build are kept in the settings untouched.
+
 Checks: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets` (pedantic, zero
-warnings), `cargo test --workspace`. The plugin's tests link the Qt shim, so put Qt's `bin`
+warnings) and `cargo test --workspace`, each also with `--no-default-features`. The plugin's tests link the Qt shim, so put Qt's `bin`
 directory on `PATH` when running them on Windows. `crates/core` (DMX input, mapping and the
 engine, no Qt or OpenRGB) builds and tests on its own.
 

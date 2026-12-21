@@ -2,12 +2,12 @@
 //! puts out as Art-Net.
 
 use crate::out_tab;
+use artnet_core::input::OwnPort;
 use artnet_core::sender::{Colors, Report, SendStatus};
 use artnet_core::{OutputDevice, Rgb, Sender};
 use openrgb_plugin::ui::Update;
 use openrgb_plugin::{Color, Device, DeviceHandler, DeviceSpec, DeviceType, Host, ZoneSpec};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU16;
 
 /// The device's identity in OpenRGB: profiles and other plugins find it by serial, so it
 /// depends on the name only (not on the universe or target, which may change).
@@ -103,7 +103,7 @@ impl Outputs {
         host: &Host,
         outputs: &[OutputDevice],
         max_fps: u32,
-        own_port: Arc<AtomicU16>,
+        own_port: OwnPort,
     ) -> (Self, Vec<String>) {
         let report_host = host.clone();
         let report: Report = Box::new(move |status| {

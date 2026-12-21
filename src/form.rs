@@ -2,12 +2,15 @@
 //! monitor on the right, with draggable dividers.
 
 use crate::devices;
+#[cfg(feature = "dmx-out")]
 use crate::out_tab;
 use crate::settings::{Settings, universes_text};
 use artnet_core::engine::{MAX_FPS, Status};
 use artnet_core::{ColorOrder, Fixture, Mapping, Pixel, Protocol};
 use openrgb_plugin::Controller;
-use openrgb_plugin::ui::{Combo, Form, Item, Page, Panel, Row, Split, Tabs, TextArea, Update};
+use openrgb_plugin::ui::{Combo, Form, Item, Panel, Row, Split, TextArea, Update};
+#[cfg(feature = "dmx-out")]
+use openrgb_plugin::ui::{Page, Tabs};
 use serde_json::Value;
 use std::fmt::Write as _;
 use std::time::Duration;
@@ -46,6 +49,7 @@ pub const LIVE: &str = "live";
 pub const UNIVERSES: &str = "universes";
 
 /// The "DMX in" / "DMX out" pages.
+#[cfg(feature = "dmx-out")]
 pub const PAGES: &str = "pages";
 /// Splitter between the left column and the tables.
 pub const COLUMNS: &str = "columns";
@@ -378,6 +382,7 @@ fn input_page(s: &Settings, choices: &[Controller]) -> Item {
 
 /// The whole tab: "DMX in" (OpenRGB devices follow incoming DMX) and "DMX out" (virtual
 /// devices sent out as Art-Net).
+#[cfg(feature = "dmx-out")]
 pub fn build(s: &Settings, choices: &[Controller]) -> Form {
     Form {
         items: vec![Item::Tabs(Tabs {
@@ -400,6 +405,14 @@ pub fn build(s: &Settings, choices: &[Controller]) -> Form {
             stretch: true,
             ..Tabs::default()
         })],
+    }
+}
+
+/// The whole tab, without "DMX out": the "DMX in" page alone.
+#[cfg(not(feature = "dmx-out"))]
+pub fn build(s: &Settings, choices: &[Controller]) -> Form {
+    Form {
+        items: vec![input_page(s, choices)],
     }
 }
 

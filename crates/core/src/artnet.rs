@@ -1,12 +1,12 @@
 //! Art-Net input: `ArtDmx` frames and `ArtSync` over UDP.
 
 use crate::dmx::{Protocol, UNIVERSE_SIZE, UniverseId};
-use crate::input::{POLL, Sink, is_timeout};
+use crate::input::{OwnPort, POLL, Sink, is_timeout};
 use artnet_protocol::ArtCommand;
 use socket2::{Domain, Socket, Type};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Art-Net's UDP port.
 pub const DEFAULT_PORT: u16 = 6454;
@@ -65,7 +65,7 @@ pub fn bind(port: u16) -> io::Result<UdpSocket> {
 /// Receives until `stop` is set, handing frames and syncs to `sink`. Datagrams from local UDP
 /// port `own` (this plugin's own sender, whose broadcasts come back to this PC; 0 for none)
 /// are skipped.
-pub fn run(socket: &UdpSocket, sink: &dyn Sink, stop: &AtomicBool, own: &AtomicU16) {
+pub fn run(socket: &UdpSocket, sink: &dyn Sink, stop: &AtomicBool, own: &OwnPort) {
     // The largest UDP payload: Windows fails a receive (WSAEMSGSIZE) instead of truncating
     // when a datagram does not fit, and an ArtDmx is only 530 bytes, but anyone on the network
     // may send more.
@@ -73,7 +73,7 @@ pub fn run(socket: &UdpSocket, sink: &dyn Sink, stop: &AtomicBool, own: &AtomicU
     let mut last_error = String::new();
     while !stop.load(Ordering::Relaxed) {
         match socket.recv_from(&mut buf) {
-            Ok((_, from)) if is_own(from, own) => {}
+            Ok((_, from)) if own.sent(from) => {}
             Ok((n, _)) => match parse(&buf[..n]) {
                 Some(Packet::Dmx { universe, data }) => sink.dmx(
                     UniverseId {
@@ -106,17 +106,6 @@ pub fn run(socket: &UdpSocket, sink: &dyn Sink, stop: &AtomicBool, own: &AtomicU
 const MAX_DATAGRAM: usize = 65_507;
 /// Pause after an unexpected receive error, so a persistent one does not spin.
 const ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
-
-/// Whether a datagram came from this plugin's own sender: from its local port and from an
-/// address of this PC (one this PC can bind to).
-fn is_own(from: SocketAddr, own: &AtomicU16) -> bool {
-    let port = own.load(Ordering::Relaxed);
-    port != 0 && from.port() == port && is_local(from.ip())
-}
-
-fn is_local(ip: std::net::IpAddr) -> bool {
-    ip.is_loopback() || UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok()
-}
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -191,7 +180,7 @@ pub(crate) mod tests {
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let input = {
             let (seen, stop) = (seen.clone(), stop.clone());
-            std::thread::spawn(move || run(&socket, seen.as_ref(), &stop, &AtomicU16::new(0)))
+            std::thread::spawn(move || run(&socket, seen.as_ref(), &stop, &OwnPort::default()))
         };
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
         tx.send_to(&[0u8; 4000], ("127.0.0.1", port)).unwrap();

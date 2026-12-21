@@ -8,6 +8,12 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+default = ["output"]
+# Output devices: colours sent out as Art-Net (`output`, `sender`), and the input filter that
+# skips the plugin's own frames.
+output = []
+
 [dependencies]
 artnet_protocol = "0.4"
 sacn = "0.12"

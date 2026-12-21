@@ -9,7 +9,9 @@
 mod devices;
 mod editor;
 mod form;
+#[cfg(feature = "dmx-out")]
 mod out_tab;
+#[cfg(feature = "dmx-out")]
 mod outputs;
 mod profile;
 mod settings;
@@ -17,13 +19,14 @@ mod settings;
 mod tests;
 
 use artnet_core::fixture::warnings;
+use artnet_core::input::OwnPort;
 use artnet_core::{Config, Engine, Output, Rgb, Status};
 use openrgb_plugin::ui::{Event, Form, Update};
 use openrgb_plugin::{Color, Controller, Host, LogLevel, Plugin, PluginInfo, export_plugin};
+#[cfg(feature = "dmx-out")]
 use outputs::Outputs;
 use settings::Settings;
-use std::sync::atomic::AtomicU16;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const SETTINGS_KEY: &str = "ArtnetPlugin";
 const LOG_PREFIX: &str = "[Art-Net]";
@@ -69,10 +72,12 @@ struct State {
     /// Name of the fixture loaded in the editor.
     editing: Option<String>,
     /// Output devices and their sender, while any are enabled.
+    #[cfg(feature = "dmx-out")]
     outputs: Option<Outputs>,
     /// The sender's local UDP port, so the Art-Net input skips the plugin's own frames.
-    own_port: Arc<AtomicU16>,
+    own_port: OwnPort,
     /// Name of the output device loaded in its editor.
+    #[cfg(feature = "dmx-out")]
     editing_output: Option<String>,
 }
 
@@ -156,6 +161,7 @@ impl State {
     /// Brings the output devices in line with the settings, changing only the devices that
     /// changed; the sender keeps running. OpenRGB then reports the changed device list through
     /// `on_controllers_changed`.
+    #[cfg(feature = "dmx-out")]
     fn refresh_outputs(&mut self) {
         let Some(host) = self.host.clone() else {
             return;
@@ -186,7 +192,8 @@ impl State {
         }
     }
 
-    /// Saves, recreates the output devices and redraws their list.
+    /// Saves, changes the output devices and redraws their list.
+    #[cfg(feature = "dmx-out")]
     fn outputs_changed(&mut self) {
         self.settings = std::mem::take(&mut self.settings).normalized();
         self.save();
@@ -282,6 +289,7 @@ fn save_inputs(state: &mut State, event: &Event) {
     state.save();
     state.refresh();
     // The update rate also caps the output devices.
+    #[cfg(feature = "dmx-out")]
     state.refresh_outputs();
     let status = match state.settings.sacn_interface() {
         Ok(_) => "Saved.".to_owned(),
@@ -313,6 +321,7 @@ impl Plugin for ArtnetPlugin {
         let mut state = self.state();
         state.host = Some(host);
         state.settings = settings;
+        #[cfg(feature = "dmx-out")]
         state.refresh_outputs();
         state.refresh();
     }
@@ -321,7 +330,10 @@ impl Plugin for ArtnetPlugin {
         let mut state = self.state();
         state.stop_engine();
         // Dropping the devices removes them from OpenRGB.
-        state.outputs = None;
+        #[cfg(feature = "dmx-out")]
+        {
+            state.outputs = None;
+        }
         state.host = None;
     }
 
@@ -332,6 +344,7 @@ impl Plugin for ArtnetPlugin {
 
     fn on_ui_event(&self, event: Event) {
         let mut state = self.state();
+        #[cfg(feature = "dmx-out")]
         if out_tab::on_event(&mut state, &event) {
             return;
         }

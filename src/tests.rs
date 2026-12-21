@@ -298,30 +298,37 @@ fn splitters_and_inputs_are_saved() {
     assert!(text.contains("Paused"), "{text}");
     assert!(text.contains("is not an IPv4 address"), "{text}");
 
-    plugin.on_ui_event(event(
-        out_tab::OUT_COLUMNS,
-        "resized",
-        &json!({"value": [350, 700]}),
-    ));
-    assert_eq!(stored(&fake)["out_columns"], json!([350, 700]));
-
-    let form = serde_json::to_value(plugin.ui().unwrap()).unwrap();
-    let pages = &form["items"][0]["pages"];
-    let input = &pages[0]["items"][0];
+    #[cfg(feature = "dmx-out")]
+    let input = {
+        plugin.on_ui_event(event(
+            out_tab::OUT_COLUMNS,
+            "resized",
+            &json!({"value": [350, 700]}),
+        ));
+        assert_eq!(stored(&fake)["out_columns"], json!([350, 700]));
+        let form = serde_json::to_value(plugin.ui().unwrap()).unwrap();
+        let pages = &form["items"][0]["pages"];
+        assert_eq!(pages[1]["title"], "DMX out");
+        assert_eq!(pages[1]["items"][0]["sizes"], json!([350, 700]));
+        pages[0]["items"][0].clone()
+    };
+    // Without "DMX out" the tab is the "DMX in" page alone.
+    #[cfg(not(feature = "dmx-out"))]
+    let input = serde_json::to_value(plugin.ui().unwrap()).unwrap()["items"][0].clone();
     assert_eq!(input["sizes"], json!([400, 900]));
     assert_eq!(input["items"][1]["sizes"], json!([200, 300]));
-    assert_eq!(pages[1]["title"], "DMX out");
-    assert_eq!(pages[1]["items"][0]["sizes"], json!([350, 700]));
     plugin.unload();
 }
 
 /// The grandMA2 par as an output device, sent to a socket of this test.
+#[cfg(feature = "dmx-out")]
 fn par_values(port: u16) -> Value {
     json!({"out_name": "Par", "out_leds": 2, "out_target": format!("127.0.0.1:{port}"),
            "out_universe": 3, "out_start": 1, "out_stride": 5, "out_color_at": 2,
            "out_dimmer_at": 1, "out_others": 255, "out_order": 0})
 }
 
+#[cfg(feature = "dmx-out")]
 #[test]
 fn output_devices_appear_in_openrgb_and_send_their_colours() {
     let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -389,6 +396,7 @@ fn output_devices_appear_in_openrgb_and_send_their_colours() {
 }
 
 /// Regression: any change to one output device recreated all of them (black, new handles).
+#[cfg(feature = "dmx-out")]
 #[test]
 fn changing_one_output_leaves_the_others_and_updates_in_place() {
     let (plugin, fake) = loaded();
@@ -427,6 +435,7 @@ fn changing_one_output_leaves_the_others_and_updates_in_place() {
     assert_eq!(fake.removed.lock().unwrap().len(), 2, "unload removes both");
 }
 
+#[cfg(feature = "dmx-out")]
 #[test]
 fn output_editor_refuses_bad_input_and_loads_devices() {
     let (plugin, fake) = loaded();

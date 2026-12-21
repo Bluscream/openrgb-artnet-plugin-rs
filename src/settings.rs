@@ -1,8 +1,10 @@
 //! Persisted settings, stored in `OpenRGB.json` under `ArtnetPlugin`.
 
+#[cfg(feature = "dmx-out")]
+use artnet_core::OutputDevice;
 use artnet_core::engine::MAX_FPS;
 use artnet_core::fixture::min_channels_per_led;
-use artnet_core::{ArtnetConfig, Config, Fixture, OutputDevice, Protocol, SacnConfig, artnet};
+use artnet_core::{ArtnetConfig, Config, Fixture, Protocol, SacnConfig, artnet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -10,7 +12,15 @@ use std::net::Ipv4Addr;
 
 const DEFAULT_FPS: u32 = 30;
 /// Most LEDs an output device can have: 32 universes of RGB pixels.
+#[cfg(feature = "dmx-out")]
 pub const MAX_OUTPUT_LEDS: u32 = 170 * 32;
+
+/// Output devices as stored. Without "DMX out" they are kept as read and saved back
+/// untouched, so a build without the feature does not lose them.
+#[cfg(feature = "dmx-out")]
+pub type StoredOutput = OutputDevice;
+#[cfg(not(feature = "dmx-out"))]
+pub type StoredOutput = Value;
 /// Highest channel a layout may start at or use: the last channel of 64 universes.
 const MAX_CHANNEL: u32 = 512 * 64;
 /// Most channels one LED can take: a whole universe.
@@ -39,7 +49,7 @@ pub struct Settings {
     pub max_fps: u32,
     pub fixtures: Vec<Fixture>,
     /// Virtual devices whose colours go out as Art-Net.
-    pub outputs: Vec<OutputDevice>,
+    pub outputs: Vec<StoredOutput>,
     /// Tab layout: widths of the settings column and the tables, as last dragged.
     pub tab_columns: Vec<u32>,
     /// Tab layout: heights of the Fixtures and Live panes, as last dragged.
@@ -121,6 +131,7 @@ impl Named for Fixture {
     }
 }
 
+#[cfg(feature = "dmx-out")]
 impl Named for OutputDevice {
     fn name(&self) -> &str {
         &self.name
@@ -259,6 +270,13 @@ impl Settings {
                     .all(|c| (1..=MAX_CHANNEL).contains(c))
             });
         }
+        #[cfg(feature = "dmx-out")]
+        self.normalize_outputs();
+        self
+    }
+
+    #[cfg(feature = "dmx-out")]
+    fn normalize_outputs(&mut self) {
         self.outputs = unique_names(std::mem::take(&mut self.outputs));
         for o in &mut self.outputs {
             trim_in_place(&mut o.target);
@@ -269,7 +287,6 @@ impl Settings {
             (o.dmx_start, o.channels_per_led, o.color_at, o.dimmer_at) =
                 (start, per_led, color, dimmer);
         }
-        self
     }
 
     /// Reads stored settings field by field: a field (or one fixture or output device) that
@@ -331,20 +348,24 @@ impl Settings {
         }
     }
 
+    #[cfg(feature = "dmx-out")]
     pub fn output(&self, name: &str) -> Option<&OutputDevice> {
         self.outputs.iter().find(|o| o.name == name)
     }
 
     /// Adds an output device, or replaces the one with its name (or `replacing`'s).
+    #[cfg(feature = "dmx-out")]
     pub fn upsert_output(&mut self, replacing: Option<&str>, output: OutputDevice) {
         upsert(&mut self.outputs, replacing, output);
     }
 
     /// Removes an output device; false if there was none.
+    #[cfg(feature = "dmx-out")]
     pub fn remove_output(&mut self, name: &str) -> bool {
         remove(&mut self.outputs, name)
     }
 
+    #[cfg(feature = "dmx-out")]
     pub fn set_output_enabled(&mut self, name: &str, enabled: bool) {
         if let Some(o) = self.outputs.iter_mut().find(|o| o.name == name) {
             o.enabled = enabled;
@@ -472,7 +493,11 @@ mod tests {
         assert!(s.artnet_sync);
         assert_eq!(s.fixtures.len(), 1);
         assert_eq!(s.fixtures[0].dmx_start, 7);
+        #[cfg(feature = "dmx-out")]
         assert_eq!(s.outputs[0].leds, 2);
+        // Without "DMX out" output devices are kept as stored, to be saved back untouched.
+        #[cfg(not(feature = "dmx-out"))]
+        assert_eq!(s.outputs[0], json!({"name": "Par", "leds": 2}));
         assert_eq!(
             Settings::from_stored(&Value::Null),
             (Settings::default(), vec![])
@@ -504,11 +529,14 @@ mod tests {
             1,
             "channels 0 and past the last are dropped"
         );
-        let o = &s.outputs[0];
-        assert_eq!(
-            (o.channels_per_led, o.leds, o.dmx_start),
-            (512, MAX_OUTPUT_LEDS, 512 * 64)
-        );
+        #[cfg(feature = "dmx-out")]
+        {
+            let o = &s.outputs[0];
+            assert_eq!(
+                (o.channels_per_led, o.leds, o.dmx_start),
+                (512, MAX_OUTPUT_LEDS, 512 * 64)
+            );
+        }
     }
 
     #[test]

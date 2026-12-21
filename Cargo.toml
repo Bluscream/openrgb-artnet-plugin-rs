@@ -33,8 +33,14 @@ crate-type = ["cdylib"]
 # Unit tests link the Qt shim: run them with Qt's bin directory on PATH (see README).
 doctest = false
 
+[features]
+default = ["dmx-out"]
+# "DMX out": output devices (virtual OpenRGB devices sent out as Art-Net). Build with
+# --no-default-features for a plugin that only receives DMX.
+dmx-out = ["artnet-core/output"]
+
 [dependencies]
-artnet-core = { path = "crates/core", package = "openrgb-artnet-core" }
+artnet-core = { path = "crates/core", package = "openrgb-artnet-core", default-features = false }
 openrgb-plugin = { git = "https://github.com/Bluscream/openrgb-plugin-rs", tag = "v0.2.4" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
