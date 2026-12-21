@@ -1,6 +1,7 @@
 //! Persisted settings, stored in `OpenRGB.json` under `ArtnetPlugin`.
 
 use artnet_core::engine::MAX_FPS;
+use artnet_core::fixture::min_channels_per_led;
 use artnet_core::{ArtnetConfig, Config, Fixture, Protocol, SacnConfig, artnet};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -126,6 +127,11 @@ impl Settings {
             }
             f.universes = universes;
             f.dmx_start = f.dmx_start.max(1);
+            f.color_at = f.color_at.max(1);
+            f.dimmer_at = f.dimmer_at.filter(|d| *d > 0);
+            f.channels_per_led = f
+                .channels_per_led
+                .max(min_channels_per_led(f.color_at, f.dimmer_at));
             fixtures.push(f);
         }
         fixtures.reverse();

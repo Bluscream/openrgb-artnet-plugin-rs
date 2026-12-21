@@ -35,8 +35,11 @@ $dll = 'openrgb_artnet_plugin.dll'
 # Fixtures on the kitchen-sink demo devices (pass its DLL with -ExtraPlugins), plus one whose
 # device does not exist, to show the notes. dmx-sender.ps1 feeds them over loopback.
 $ks = '|openrgb-kitchen-sink-plugin-rs|'
+# Art-Net on 16454, not 6454: an OpenRGB running this plugin for real may hold 6454 too, and
+# unicast test frames must not reach it.
 $settings = @{
     ArtnetPlugin = @{
+        artnet_port = 16454
         tab_columns = @(430, 820)
         tab_rows    = @(330, 330)
         fixtures    = @(
@@ -49,7 +52,7 @@ $settings = @{
     }
 } | ConvertTo-Json -Depth 8
 $profiles = @()
-$environment = @{}
+$environment = @{ DMX_SENDER_ARTNET_PORT = '16454' }
 $servers = @('dmx-sender.ps1')
 $prepare = $null
 $shots = @(

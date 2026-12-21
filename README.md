@@ -42,10 +42,14 @@ Regenerate with `pwsh tools/screenshots.ps1 -ExtraPlugins <path to openrgb_kitch
 - **Fixtures**: a device or one of its zones, a protocol, one or more universes (channel 513 is
   channel 1 of the second), a first channel, a colour order (RGB, RBG, GRB, GBR, BRG, BGR) and
   a mapping:
-  - *Linear*: LED `n` uses channels `first + 3n`, `+1`, `+2`.
-  - *Custom*: a list of `{"led": n, "channels": [r, g, b]}` per LED (LED 0 is the first LED of
-    the zone). "Fill the custom patch from the first channel" writes the linear patch there to
-    start from. LEDs without an entry stay black.
+  - *Linear*: each LED takes *Channels per LED* channels from the first channel on (3 for plain
+    RGB). *Colour from* is where red sits among them, *Dimmer at* an optional dimmer channel
+    that scales the colour. A console fixture with Dimmer, R, G, B, Shutter is 5 per LED, colour
+    from 2, dimmer at 1; shutter and strobe channels are ignored.
+  - *Custom*: a list of `{"led": n, "channels": [r, g, b]}` per LED, optionally with
+    `"dimmer": channel` (LED 0 is the first LED of the zone). "Fill the custom patch from the
+    first channel" writes the linear patch there to start from. LEDs without an entry stay
+    black.
 - **Output**: devices are switched to their Direct mode once; colours are written at most
   *Most updates* times a second (default 30), only for fixtures whose colours changed, with
   one hardware update per device and frame.

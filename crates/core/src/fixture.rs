@@ -111,6 +111,30 @@ pub struct Pixel {
     /// Three 1-based channels counted across the fixture's universes, in the fixture's colour
     /// order.
     pub channels: [u32; 3],
+    /// Dimmer channel scaling the colour (0 = dark, 255 = as sent); none for full.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimmer: Option<u32>,
+}
+
+impl Pixel {
+    /// Every channel the pixel reads.
+    fn all_channels(&self) -> impl Iterator<Item = u32> + '_ {
+        self.channels.iter().copied().chain(self.dimmer)
+    }
+}
+
+/// Scales a channel value by a dimmer value, rounding.
+fn dim(value: u8, dimmer: u8) -> u8 {
+    u8::try_from((u16::from(value) * u16::from(dimmer) + 127) / 255).unwrap_or(u8::MAX)
+}
+
+/// Channels per LED a fixture needs for its colour (and dimmer) positions.
+#[must_use]
+pub fn min_channels_per_led(color_at: u32, dimmer_at: Option<u32>) -> u32 {
+    color_at
+        .saturating_add(2)
+        .max(dimmer_at.unwrap_or(0))
+        .max(3)
 }
 
 /// A fixture as the user set it up.
@@ -131,6 +155,13 @@ pub struct Fixture {
     pub universes: Vec<u16>,
     /// First channel of a linear mapping (1-based).
     pub dmx_start: u32,
+    /// Channels each LED takes in a linear mapping (3 for plain RGB, 5 for a dimmer + RGB +
+    /// shutter par).
+    pub channels_per_led: u32,
+    /// Position of the first colour channel within an LED's channels (1-based).
+    pub color_at: u32,
+    /// Position of a dimmer channel within an LED's channels (1-based), if the fixture has one.
+    pub dimmer_at: Option<u32>,
     /// Order of each pixel's channels.
     pub color_order: ColorOrder,
     /// Linear or custom.
@@ -151,6 +182,9 @@ impl Default for Fixture {
             protocol: Protocol::default(),
             universes: vec![Protocol::default().default_universe()],
             dmx_start: 1,
+            channels_per_led: 3,
+            color_at: 1,
+            dimmer_at: None,
             color_order: ColorOrder::default(),
             mapping: Mapping::default(),
             pixels: Vec::new(),
@@ -161,15 +195,23 @@ impl Default for Fixture {
 
 impl Fixture {
     /// The linear patch for `leds` LEDs from [`Fixture::dmx_start`], as custom pixels: the
-    /// starting point for editing a custom mapping.
+    /// starting point for editing a custom mapping. LED `n` takes the channels
+    /// `dmx_start + n * channels_per_led` onwards.
     #[must_use]
     pub fn linear_pixels(&self, leds: u32) -> Vec<Pixel> {
+        let stride = self
+            .channels_per_led
+            .max(min_channels_per_led(self.color_at, self.dimmer_at));
+        // Positions are 1-based within the LED's block.
+        let at = |block: u32, position: u32| block.saturating_add(position.saturating_sub(1));
         (0..leds)
             .map(|led| {
-                let base = self.dmx_start.saturating_add(led.saturating_mul(3));
+                let block = self.dmx_start.saturating_add(led.saturating_mul(stride));
+                let red = at(block, self.color_at.max(1));
                 Pixel {
                     led,
-                    channels: [base, base.saturating_add(1), base.saturating_add(2)],
+                    channels: [red, red.saturating_add(1), red.saturating_add(2)],
+                    dimmer: self.dimmer_at.map(|d| at(block, d)),
                 }
             })
             .collect()
@@ -198,7 +240,7 @@ pub struct Compiled {
     universes: Vec<u16>,
     order: ColorOrder,
     /// Channels per LED; `None` for unmapped LEDs.
-    channels: Vec<Option<[u32; 3]>>,
+    pixels: Vec<Option<Pixel>>,
 }
 
 impl Compiled {
@@ -207,22 +249,19 @@ impl Compiled {
     #[must_use]
     pub fn new(fixture: &Fixture, target: Target) -> Self {
         let leds = usize::try_from(target.leds).unwrap_or(0);
-        let channels = if fixture.mapping == Mapping::Custom && !fixture.pixels.is_empty() {
-            let mut channels = vec![None; leds];
+        let pixels = if fixture.mapping == Mapping::Custom && !fixture.pixels.is_empty() {
+            let mut pixels = vec![None; leds];
             for p in &fixture.pixels {
-                if let Some(slot) = usize::try_from(p.led)
-                    .ok()
-                    .and_then(|i| channels.get_mut(i))
-                {
-                    *slot = Some(p.channels);
+                if let Some(slot) = usize::try_from(p.led).ok().and_then(|i| pixels.get_mut(i)) {
+                    *slot = Some(*p);
                 }
             }
-            channels
+            pixels
         } else {
             fixture
                 .linear_pixels(target.leds)
                 .into_iter()
-                .map(|p| Some(p.channels))
+                .map(Some)
                 .collect()
         };
         Self {
@@ -231,31 +270,40 @@ impl Compiled {
             protocol: fixture.protocol,
             universes: fixture.universes.clone(),
             order: fixture.color_order,
-            channels,
+            pixels,
         }
     }
 
     /// The colours the current frames give, one per LED.
     #[must_use]
     pub fn map(&self, store: &DmxStore) -> Vec<Rgb> {
-        self.channels
+        let read = |ch| store.channel(self.protocol, &self.universes, ch);
+        self.pixels
             .iter()
-            .map(|c| match c {
-                Some(ch) => self
-                    .order
-                    .apply(ch.map(|ch| store.channel(self.protocol, &self.universes, ch))),
-                None => Rgb::default(),
+            .map(|p| {
+                let Some(p) = p else {
+                    return Rgb::default();
+                };
+                let c = self.order.apply(p.channels.map(read));
+                match p.dimmer.map(read) {
+                    Some(d) => Rgb {
+                        r: dim(c.r, d),
+                        g: dim(c.g, d),
+                        b: dim(c.b, d),
+                    },
+                    None => c,
+                }
             })
             .collect()
     }
 
-    /// Highest channel used (0 for none).
+    /// Highest channel used, dimmers included (0 for none).
     #[must_use]
     pub fn last_channel(&self) -> u32 {
-        self.channels
+        self.pixels
             .iter()
             .flatten()
-            .flat_map(|c| c.iter().copied())
+            .flat_map(Pixel::all_channels)
             .max()
             .unwrap_or(0)
     }
@@ -288,7 +336,8 @@ pub fn warnings(fixtures: &[Compiled]) -> Vec<String> {
                 f.universes.len()
             ));
         }
-        for ch in f.channels.iter().flatten().flat_map(|c| c.iter().copied()) {
+        // Colour channels only: one dimmer channel shared by several LEDs or fixtures is normal.
+        for ch in f.pixels.iter().flatten().flat_map(|p| p.channels) {
             let Some(index) = ch.checked_sub(1).and_then(|i| usize::try_from(i).ok()) else {
                 continue;
             };
@@ -395,19 +444,85 @@ mod tests {
                 Pixel {
                     led: 2,
                     channels: [1, 2, 3],
+                    dimmer: None,
+                },
+                Pixel {
+                    led: 1,
+                    channels: [1, 2, 3],
+                    dimmer: Some(4), // half
                 },
                 Pixel {
                     led: 9, // past the target: ignored
                     channels: [1, 2, 3],
+                    dimmer: None,
                 },
             ],
             ..Fixture::default()
         };
         let c = Compiled::new(&f, target(3));
-        let colors = c.map(&store(Protocol::Sacn, 1, &[7, 8, 9]));
+        let colors = c.map(&store(Protocol::Sacn, 1, &[200, 100, 10, 128]));
         assert_eq!(colors[0], Rgb::default());
-        assert_eq!(colors[2], Rgb { r: 7, g: 8, b: 9 });
+        assert_eq!(
+            colors[1],
+            Rgb {
+                r: 100,
+                g: 50,
+                b: 5
+            }
+        );
+        assert_eq!(
+            colors[2],
+            Rgb {
+                r: 200,
+                g: 100,
+                b: 10
+            }
+        );
         assert_eq!(colors.len(), 3);
+        let json: Vec<Pixel> =
+            serde_json::from_str(r#"[{"led":0,"channels":[1,2,3],"dimmer":7}]"#).unwrap();
+        assert_eq!(json[0].dimmer, Some(7));
+    }
+
+    /// The grandMA2 "Par" (Dimmer, R, G, B, Shutter) patched at 1, 6, 11, ...
+    #[test]
+    fn five_channel_pars_with_a_dimmer() {
+        let f = Fixture {
+            channels_per_led: 5,
+            color_at: 2,
+            dimmer_at: Some(1),
+            ..Fixture::default()
+        };
+        let p = f.linear_pixels(2);
+        assert_eq!(
+            p[1],
+            Pixel {
+                led: 1,
+                channels: [7, 8, 9],
+                dimmer: Some(6)
+            }
+        );
+        let c = Compiled::new(&f, target(2));
+        // Par 1: dimmer 0 with full colour stays dark; par 2: full dimmer shows its colour.
+        let frame = [0, 255, 255, 255, 255, 255, 10, 20, 30, 0];
+        let colors = c.map(&store(Protocol::Artnet, 0, &frame));
+        assert_eq!(
+            colors,
+            [
+                Rgb::default(),
+                Rgb {
+                    r: 10,
+                    g: 20,
+                    b: 30
+                }
+            ]
+        );
+        assert_eq!(c.last_channel(), 9);
+        assert_eq!(min_channels_per_led(2, Some(1)), 4);
+        assert_eq!(min_channels_per_led(1, Some(6)), 6);
+        assert_eq!(dim(255, 255), 255);
+        assert_eq!(dim(255, 0), 0);
+        assert_eq!(dim(255, 128), 128);
     }
 
     #[test]
@@ -434,7 +549,8 @@ mod tests {
             p[1],
             Pixel {
                 led: 1,
-                channels: [13, 14, 15]
+                channels: [13, 14, 15],
+                dimmer: None
             }
         );
         let json = serde_json::to_string(&p[0]).unwrap();

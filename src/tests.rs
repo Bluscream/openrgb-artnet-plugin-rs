@@ -178,6 +178,49 @@ fn clicking_toggling_and_removing_fixtures() {
 }
 
 #[test]
+fn five_channel_pars_save_and_fill_with_their_dimmer() {
+    let (plugin, fake) = loaded();
+    let mut values = logo_values();
+    values["fx_stride"] = json!(5);
+    values["fx_color_at"] = json!(2);
+    values["fx_dimmer_at"] = json!(1);
+    plugin.on_ui_event(event(form::FX_SAVE, "clicked", &json!({"values": values})));
+    let f = &stored(&fake)["fixtures"][0];
+    assert_eq!(
+        (&f["channels_per_led"], &f["color_at"], &f["dimmer_at"]),
+        (&json!(5), &json!(2), &json!(1))
+    );
+    assert!(
+        ui(&fake).contains("from 4, 5 per LED, dimmer"),
+        "{}",
+        ui(&fake)
+    );
+
+    values["fx_start"] = json!(1);
+    plugin.on_ui_event(event(form::FX_FILL, "clicked", &json!({"values": values})));
+    assert!(
+        ui(&fake).contains(r#"{\"led\":1,\"channels\":[7,8,9],\"dimmer\":6}"#),
+        "{}",
+        ui(&fake)
+    );
+
+    // A dimmer on a colour channel, or too few channels per LED, is refused.
+    values["fx_dimmer_at"] = json!(3);
+    plugin.on_ui_event(event(form::FX_SAVE, "clicked", &json!({"values": values})));
+    values["fx_dimmer_at"] = json!(1);
+    values["fx_stride"] = json!(3);
+    plugin.on_ui_event(event(form::FX_SAVE, "clicked", &json!({"values": values})));
+    let text = ui(&fake);
+    assert!(text.contains("The dimmer cannot be one of the three colour channels."));
+    assert!(
+        text.contains("Channels per LED must be at least 4"),
+        "{text}"
+    );
+    assert_eq!(stored(&fake)["fixtures"][0]["channels_per_led"], 5);
+    plugin.unload();
+}
+
+#[test]
 fn fill_writes_the_linear_patch_of_the_chosen_zone() {
     let (plugin, fake) = loaded();
     plugin.on_ui_event(event(

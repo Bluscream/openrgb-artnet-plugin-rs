@@ -6,8 +6,9 @@ use crate::settings::{Settings, universes_text};
 use artnet_core::engine::{MAX_FPS, Status};
 use artnet_core::{ColorOrder, Fixture, Mapping, Pixel, Protocol};
 use openrgb_plugin::Controller;
-use openrgb_plugin::ui::{Combo, Form, Item, Row, Split, TextArea, Update};
+use openrgb_plugin::ui::{Combo, Form, Item, Panel, Row, Split, TextArea, Update};
 use serde_json::Value;
+use std::fmt::Write as _;
 use std::time::Duration;
 
 pub const ACTIVE: &str = "active";
@@ -26,6 +27,9 @@ pub const FX_ZONE: &str = "fx_zone";
 pub const FX_PROTOCOL: &str = "fx_protocol";
 pub const FX_UNIVERSES: &str = "fx_universes";
 pub const FX_START: &str = "fx_start";
+pub const FX_STRIDE: &str = "fx_stride";
+pub const FX_COLOR_AT: &str = "fx_color_at";
+pub const FX_DIMMER_AT: &str = "fx_dimmer_at";
 pub const FX_ORDER: &str = "fx_order";
 pub const FX_MAPPING: &str = "fx_mapping";
 pub const FX_PIXELS: &str = "fx_pixels";
@@ -49,6 +53,8 @@ const MIN_ROWS: [u32; 2] = [110, 110];
 
 /// Highest DMX start channel: the last channel of 64 universes.
 const MAX_START: i64 = 512 * 64;
+/// Most channels one LED can take: a whole universe.
+const MAX_PER_LED: i64 = 512;
 
 /// The first device entry, for "no device chosen".
 const NO_DEVICE: &str = "Choose a device";
@@ -174,16 +180,31 @@ fn fixture_group(choices: &[Controller]) -> Item {
                 placeholder: "0 or 0, 1".into(),
                 tooltip: "Comma-separated, in order: channel 513 is channel 1 of the second".into(),
             },
-            Item::Int {
-                id: FX_START.into(),
-                label: "First channel".into(),
-                value: 1,
-                min: 1,
-                max: MAX_START,
-                step: 1,
-                suffix: String::new(),
-                tooltip: "LED 1 uses this channel and the next two (linear mapping)".into(),
-            },
+            int(
+                FX_START,
+                "First channel",
+                (1, 1, MAX_START),
+                "Where LED 1's channels start (linear mapping)",
+            ),
+            int(
+                FX_STRIDE,
+                "Channels per LED",
+                (3, 3, MAX_PER_LED),
+                "3 for plain RGB; 5 for a Dimmer, R, G, B, Shutter par",
+            ),
+            int(
+                FX_COLOR_AT,
+                "Colour from",
+                (1, 1, MAX_PER_LED - 2),
+                "Position of the red (first colour) channel within an LED's channels",
+            ),
+            int(
+                FX_DIMMER_AT,
+                "Dimmer at",
+                (0, 0, MAX_PER_LED),
+                "Position of a dimmer channel within an LED's channels that scales the colour; \
+                 0 for none",
+            ),
             combo(
                 FX_ORDER,
                 "Colour order",
@@ -210,9 +231,15 @@ fn fixture_group(choices: &[Controller]) -> Item {
                 ..TextArea::default()
             }),
             button(FX_FILL, "Fill the custom patch from the first channel"),
-            button(FX_SAVE, "Save fixture"),
-            button(FX_REMOVE, "Remove fixture"),
-            button(FX_NEW, "New fixture"),
+            Item::Panel(Panel {
+                horizontal: true,
+                items: vec![
+                    button(FX_SAVE, "Save fixture"),
+                    button(FX_REMOVE, "Remove"),
+                    button(FX_NEW, "New"),
+                ],
+                ..Panel::default()
+            }),
             label(FX_STATUS, ""),
         ],
     }
@@ -220,9 +247,31 @@ fn fixture_group(choices: &[Controller]) -> Item {
 
 /// Describes where a fixture's colours come from, for the list.
 fn channels_text(f: &Fixture) -> String {
-    match f.mapping {
-        Mapping::Custom if !f.pixels.is_empty() => format!("custom, {} LEDs", f.pixels.len()),
-        _ => format!("from {}", f.dmx_start),
+    if f.mapping == Mapping::Custom && !f.pixels.is_empty() {
+        return format!("custom, {} LEDs", f.pixels.len());
+    }
+    let mut text = format!("from {}", f.dmx_start);
+    if f.channels_per_led != 3 || f.color_at != 1 {
+        // Writing to a String cannot fail.
+        let _ = write!(text, ", {} per LED", f.channels_per_led);
+    }
+    if f.dimmer_at.is_some() {
+        text.push_str(", dimmer");
+    }
+    text
+}
+
+/// A number field; `range` is (value, min, max).
+fn int(id: &str, label: &str, range: (i64, i64, i64), tooltip: &str) -> Item {
+    Item::Int {
+        id: id.into(),
+        label: label.into(),
+        value: range.0,
+        min: range.1,
+        max: range.2,
+        step: 1,
+        suffix: String::new(),
+        tooltip: tooltip.into(),
     }
 }
 
@@ -389,6 +438,9 @@ pub fn edit(f: &Fixture, choices: &[Controller]) -> Vec<Update> {
         Update::value(FX_PROTOCOL, index_of(&Protocol::ALL, &f.protocol)),
         Update::value(FX_UNIVERSES, universes_text(&f.universes)),
         Update::value(FX_START, i64::from(f.dmx_start)),
+        Update::value(FX_STRIDE, i64::from(f.channels_per_led)),
+        Update::value(FX_COLOR_AT, i64::from(f.color_at)),
+        Update::value(FX_DIMMER_AT, i64::from(f.dimmer_at.unwrap_or(0))),
         Update::value(FX_ORDER, index_of(&ColorOrder::ALL, &f.color_order)),
         Update::value(FX_MAPPING, index_of(&Mapping::ALL, &f.mapping)),
         Update::value(FX_PIXELS, pixels_text(&f.pixels)),

@@ -2,6 +2,7 @@
 
 use crate::settings::parse_universes;
 use crate::{State, devices, form};
+use artnet_core::fixture::min_channels_per_led;
 use artnet_core::{ColorOrder, Fixture, Mapping, Protocol};
 use openrgb_plugin::Controller;
 use openrgb_plugin::ui::{Event, Update};
@@ -88,6 +89,37 @@ fn protocol_chosen(state: &State, event: &Event) {
     }
 }
 
+fn number(event: &Event, id: &str, default: u32) -> u32 {
+    event
+        .int(id)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(default)
+}
+
+/// The channel layout fields (first channel, channels per LED, colour and dimmer positions) as
+/// a fixture without device or name.
+fn layout(event: &Event) -> Result<Fixture, String> {
+    let color_at = number(event, form::FX_COLOR_AT, 1).max(1);
+    let dimmer_at = Some(number(event, form::FX_DIMMER_AT, 0)).filter(|d| *d > 0);
+    let channels_per_led = number(event, form::FX_STRIDE, 3);
+    if dimmer_at.is_some_and(|d| (color_at..color_at + 3).contains(&d)) {
+        return Err("The dimmer cannot be one of the three colour channels.".into());
+    }
+    let needed = min_channels_per_led(color_at, dimmer_at);
+    if channels_per_led < needed {
+        return Err(format!(
+            "Channels per LED must be at least {needed} for these colour and dimmer positions."
+        ));
+    }
+    Ok(Fixture {
+        dmx_start: number(event, form::FX_START, 1).max(1),
+        channels_per_led,
+        color_at,
+        dimmer_at,
+        ..Fixture::default()
+    })
+}
+
 /// The fixture the editor describes.
 fn read(state: &State, event: &Event) -> Result<Fixture, String> {
     let name = event.text(form::FX_NAME).unwrap_or_default().trim();
@@ -120,6 +152,7 @@ fn read(state: &State, event: &Event) -> Result<Fixture, String> {
         .get(selected(event, form::FX_MAPPING))
         .copied()
         .unwrap_or_default();
+    let layout = layout(event)?;
     Ok(Fixture {
         name: name.to_owned(),
         device,
@@ -127,11 +160,10 @@ fn read(state: &State, event: &Event) -> Result<Fixture, String> {
         zone: zone.checked_sub(1).and_then(|z| u32::try_from(z).ok()),
         protocol,
         universes: parse_universes(event.text(form::FX_UNIVERSES).unwrap_or_default(), protocol)?,
-        dmx_start: event
-            .int(form::FX_START)
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(1)
-            .max(1),
+        dmx_start: layout.dmx_start,
+        channels_per_led: layout.channels_per_led,
+        color_at: layout.color_at,
+        dimmer_at: layout.dimmer_at,
         color_order: ColorOrder::ALL
             .get(selected(event, form::FX_ORDER))
             .copied()
@@ -181,16 +213,15 @@ fn fill(state: &State, event: &Event) {
         None => device.leds,
         Some(z) => device.zones.get(z).map_or(0, |z| z.leds),
     };
-    let start = event
-        .int(form::FX_START)
-        .and_then(|v| u32::try_from(v).ok())
-        .unwrap_or(1)
-        .max(1);
-    let pixels = Fixture {
-        dmx_start: start,
-        ..Fixture::default()
-    }
-    .linear_pixels(leds);
+    let layout = match layout(event) {
+        Ok(layout) => layout,
+        Err(problem) => {
+            state.update_ui([Update::text(form::FX_STATUS, problem)]);
+            return;
+        }
+    };
+    let start = layout.dmx_start;
+    let pixels = layout.linear_pixels(leds);
     let custom = Mapping::ALL
         .iter()
         .position(|m| *m == Mapping::Custom)

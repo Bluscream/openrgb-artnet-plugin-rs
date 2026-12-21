@@ -11,7 +11,8 @@
 [CmdletBinding()]
 param(
     [int] $Seconds = 120,
-    [int] $ArtnetPort = 6454,
+    # DMX_SENDER_ARTNET_PORT: set by tools/screenshots.ps1 for its test instance.
+    [int] $ArtnetPort = $(if ($env:DMX_SENDER_ARTNET_PORT) { [int]$env:DMX_SENDER_ARTNET_PORT } else { 6454 }),
     [int] $SacnPort = 5568
 )
 Set-StrictMode -Version Latest
