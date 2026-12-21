@@ -8,10 +8,14 @@
 
 # Art-Net Rust Plugin for OpenRGB
 
-Drive OpenRGB devices from a lighting console, a DMX app or anything else that sends **Art-Net**
-or **sACN (E1.31)**. Patch a keyboard, a RAM stick or an LED strip like a lighting fixture: pick
-the device (or one zone), the universe and the first channel, and each LED follows three DMX
-channels.
+DMX both ways, inside OpenRGB:
+
+- **DMX in**: drive OpenRGB devices from a lighting console, a DMX app or anything else that
+  sends **Art-Net** or **sACN (E1.31)**. Patch a keyboard, a RAM stick or an LED strip like a
+  lighting fixture: pick the device (or one zone), the universe and the first channel.
+- **DMX out**: add **output devices**, virtual OpenRGB devices whose colours go out as Art-Net
+  to real DMX lights (pars, pixel bars, an Art-Net node). Effects, profiles and other plugins
+  drive them like any other device, the way OpenRGB's own E1.31 and serial DMX devices work.
 
 It runs inside OpenRGB, written in safe Rust with
 [openrgb-plugin-rs](https://github.com/Bluscream/openrgb-plugin-rs): no SDK server to enable, no
@@ -25,7 +29,8 @@ that talks to OpenRGB's SDK server.
 <details><summary><b>Click to show the screenshots</b></summary>
 
 <table>
-<tr><td width="50%" valign="top"><sub>Plugin tab</sub><br><b>Fixtures on demo devices, with live Art-Net and sACN</b><br><a href="docs/screenshots/tab-artnet.png"><img src="docs/screenshots/tab-artnet.png" alt="The Art-Net tab" width="100%"></a></td><td width="50%" valign="top"><sub>OpenRGB</sub><br><b>The plugin's entry in Settings > Plugins</b><br><a href="docs/screenshots/plugin-list.png"><img src="docs/screenshots/plugin-list.png" alt="The plugin's entry in Settings > Plugins" width="100%"></a></td></tr>
+<tr><td width="50%" valign="top"><sub>DMX in</sub><br><b>Fixtures on demo devices, with live Art-Net and sACN</b><br><a href="docs/screenshots/tab-artnet.png"><img src="docs/screenshots/tab-artnet.png" alt="The DMX in page" width="100%"></a></td><td width="50%" valign="top"><sub>DMX out</sub><br><b>Output devices: a par and a pixel bar</b><br><a href="docs/screenshots/tab-artnet-out.png"><img src="docs/screenshots/tab-artnet-out.png" alt="The DMX out page" width="100%"></a></td></tr>
+<tr><td width="50%" valign="top"><sub>OpenRGB</sub><br><b>Output devices in OpenRGB's device list</b><br><a href="docs/screenshots/devices.png"><img src="docs/screenshots/devices.png" alt="Output devices in the device list" width="100%"></a></td><td width="50%" valign="top"><sub>OpenRGB</sub><br><b>The plugin's entry in Settings > Plugins</b><br><a href="docs/screenshots/plugin-list.png"><img src="docs/screenshots/plugin-list.png" alt="The plugin's entry in Settings > Plugins" width="100%"></a></td></tr>
 </table>
 
 Regenerate with `pwsh tools/screenshots.ps1 -ExtraPlugins <path to openrgb_kitchen_sink_plugin.dll>` after a release build. It runs a separate OpenRGB with a throwaway configuration, the kitchen-sink plugin's demo devices and placeholder fixtures, and feeds it test DMX over loopback (`tools/screenshots/dmx-sender.ps1`), so nothing personal shows up and no real device changes.
@@ -59,6 +64,22 @@ Regenerate with `pwsh tools/screenshots.ps1 -ExtraPlugins <path to openrgb_kitch
   to leave its LEDs alone. Notes under the list name fixtures whose device is missing, fixtures
   that need more universes than they list and channels two fixtures share.
 - Devices are found again by name, location and serial after OpenRGB restarts or rescans.
+
+### Output devices ("DMX out")
+
+- Each one has a name, a number of LEDs (one per fixture or pixel), a target (an IP address or
+  host name, optionally `:port`; empty for broadcast), a universe and a first channel, and the
+  same channel layout as fixtures: channels per LED, colour position, an optional dimmer channel
+  (sent at full) and a value for the remaining channels (shutter, strobe: often 255 opens the
+  shutter). The grandMA2-style Dimmer, R, G, B, Shutter par is 5 per LED, colour from 2,
+  dimmer at 1, other channels 255.
+- Channels past 512 continue in the next universe. Devices sending to the same target and
+  universe share one frame, so two pars on one universe do not blank each other.
+- Frames go out when the colours change (at most *Most updates* per second) and again every
+  second without changes, as Art-Net nodes expect. The page shows how many frames go out.
+- Output devices appear in OpenRGB with the vendor "Art-Net" and the serial
+  `artnet-out:<name>`; unticking one removes it. They are not offered as fixture devices, and
+  the Art-Net input ignores the plugin's own frames, so DMX in cannot feed back into DMX out.
 
 ## Profiles
 
@@ -107,6 +128,7 @@ OpenRGB 1.1 for Windows.
 - The Art-Net universe filter and the sACN universe list are gone: each fixture names its
   universes, and sACN joins exactly those.
 - Custom patches use LED numbers within the zone, not within the device.
+- Added: output devices (artnet-to-openrgb only receives).
 - Not ported: the patch editor's grid and JSON import/export (the custom patch is edited as
   JSON in the tab), Docker files and the device-listing CLI (the device dropdown shows the
   devices and zones).

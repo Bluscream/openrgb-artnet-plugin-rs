@@ -49,6 +49,11 @@ $settings = @{
             @{ name = 'Fan logo'; device = "Kitchen Sink Fan${ks}ks-fan"; device_name = 'Kitchen Sink Fan'; zone = 1; protocol = 'sacn'; universes = @(1); mapping = 'custom'; pixels = @(@{ led = 0; channels = @(37, 38, 39) }) }
             @{ name = 'Shelf'; device = 'Shelf Light|HID: shelf|'; device_name = 'Shelf Light'; protocol = 'artnet'; universes = @(2); dmx_start = 1 }
         )
+        # Output devices send to loopback port 16455, where nothing but a test listener runs.
+        outputs     = @(
+            @{ name = 'Stage par'; leds = 1; target = '127.0.0.1:16455'; universe = 1; dmx_start = 1; channels_per_led = 5; color_at = 2; dimmer_at = 1; others = 255 }
+            @{ name = 'Pixel bar'; leds = 12; target = '127.0.0.1:16455'; universe = 1; dmx_start = 11 }
+        )
     }
 } | ConvertTo-Json -Depth 8
 $profiles = @()
@@ -57,6 +62,8 @@ $servers = @('dmx-sender.ps1')
 $prepare = $null
 $shots = @(
     @{ File = 'tab-artnet.png'; Tab = 'Art-Net'; Wait = 4 }
+    @{ File = 'tab-artnet-out.png'; Tab = 'Art-Net'; Do = { Select-InnerPage 'DMX out' }; Wait = 2 }
+    @{ File = 'devices.png'; Tab = 'Devices'; Wait = 1 }
     # The kitchen-sink table refreshes on its buttons: read the colours the fixtures set.
     @{ File = 'kitchen-sink-devices.png'; Tab = 'Kitchen Sink'; Do = { Invoke-Ui 'read' }; Wait = 1 }
     @{ File = 'plugin-list.png'; Tab = 'Settings'; SettingsPage = 2 }
@@ -176,6 +183,20 @@ function Select-Tab([string] $Name, [int] $SettingsPage = -1) {
         $pages[$SettingsPage].GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
         Start-Sleep -Milliseconds 700
     }
+}
+
+# Selects a page of a tab widget inside a plugin tab, by its title.
+function Select-InnerPage([string] $Name) {
+    $root = $A::FromHandle($script:main)
+    $all = @($root.FindAll('Descendants', (New-Object Windows.Automation.PropertyCondition($A::ControlTypeProperty, [Windows.Automation.ControlType]::TabItem))))
+    # Inner ids are paths that run through MainTabBar too: skip only the main bar's own tabs.
+    $tab = $all | Where-Object { $_.Current.Name -eq $Name -and $_.Current.AutomationId -notlike '*MainTabBar.qt_tabwidget_tabbar' } | Select-Object -First 1
+    if (-not $tab) {
+        $seen = ($all | ForEach-Object { "'$($_.Current.Name)' ($($_.Current.AutomationId))" }) -join ', '
+        throw "page '$Name' not found; tab items: $seen"
+    }
+    $tab.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    Start-Sleep -Milliseconds 700
 }
 
 # Selects an effect page by clicking its row in the effect list (row id e<n>.row).

@@ -2,12 +2,14 @@
 
 use artnet_core::engine::MAX_FPS;
 use artnet_core::fixture::min_channels_per_led;
-use artnet_core::{ArtnetConfig, Config, Fixture, Protocol, SacnConfig, artnet};
+use artnet_core::{ArtnetConfig, Config, Fixture, OutputDevice, Protocol, SacnConfig, artnet};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 
 const DEFAULT_FPS: u32 = 30;
+/// Most LEDs an output device can have: 32 universes of RGB pixels.
+pub const MAX_OUTPUT_LEDS: u32 = 170 * 32;
 
 // Each bool is an independent checkbox of the tab, stored as a JSON boolean; enums would only
 // rename them and change the stored format.
@@ -27,10 +29,14 @@ pub struct Settings {
     /// Highest number of LED updates per second.
     pub max_fps: u32,
     pub fixtures: Vec<Fixture>,
+    /// Virtual devices whose colours go out as Art-Net.
+    pub outputs: Vec<OutputDevice>,
     /// Tab layout: widths of the settings column and the tables, as last dragged.
     pub tab_columns: Vec<u32>,
     /// Tab layout: heights of the Fixtures and Live panes, as last dragged.
     pub tab_rows: Vec<u32>,
+    /// "DMX out" page layout: widths of the editor and the device list.
+    pub out_columns: Vec<u32>,
 }
 
 impl Default for Settings {
@@ -44,8 +50,10 @@ impl Default for Settings {
             sacn_interface: String::new(),
             max_fps: DEFAULT_FPS,
             fixtures: Vec::new(),
+            outputs: Vec::new(),
             tab_columns: Vec::new(),
             tab_rows: Vec::new(),
+            out_columns: Vec::new(),
         }
     }
 }
@@ -89,6 +97,74 @@ fn trim_in_place(s: &mut String) {
     s.drain(..start);
 }
 
+/// Things identified by their name in the tab: fixtures and output devices.
+pub trait Named {
+    fn name(&self) -> &str;
+    fn name_mut(&mut self) -> &mut String;
+}
+
+impl Named for Fixture {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn name_mut(&mut self) -> &mut String {
+        &mut self.name
+    }
+}
+
+impl Named for OutputDevice {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn name_mut(&mut self) -> &mut String {
+        &mut self.name
+    }
+}
+
+/// Adds `item`, or replaces the one with its name (or `replacing`'s, keeping the position on
+/// a rename). Renaming onto another item's name replaces that item.
+fn upsert<T: Named>(list: &mut Vec<T>, replacing: Option<&str>, item: T) {
+    let position = |list: &[T], name: &str| list.iter().position(|x| x.name() == name);
+    let at = replacing
+        .and_then(|old| position(list, old))
+        .or_else(|| position(list, item.name()));
+    let name = item.name().to_owned();
+    let keep = if let Some(i) = at {
+        list[i] = item;
+        i
+    } else {
+        list.push(item);
+        list.len() - 1
+    };
+    let mut i = 0;
+    list.retain(|x| {
+        let kept = i == keep || x.name() != name;
+        i += 1;
+        kept
+    });
+}
+
+fn remove<T: Named>(list: &mut Vec<T>, name: &str) -> bool {
+    let before = list.len();
+    list.retain(|x| x.name() != name);
+    list.len() != before
+}
+
+/// Trims names and drops empty or repeated ones (the last of a repeated name wins).
+fn unique_names<T: Named>(list: Vec<T>) -> Vec<T> {
+    let mut seen = BTreeSet::new();
+    let mut out: Vec<T> = list
+        .into_iter()
+        .rev()
+        .filter_map(|mut x| {
+            trim_in_place(x.name_mut());
+            (!x.name().is_empty() && seen.insert(x.name().to_owned())).then_some(x)
+        })
+        .collect();
+    out.reverse();
+    out
+}
+
 /// Universes as the tab shows them: `0, 1`.
 pub fn universes_text(universes: &[u16]) -> String {
     universes
@@ -108,16 +184,11 @@ impl Settings {
             self.artnet_port = artnet::DEFAULT_PORT;
         }
         trim_in_place(&mut self.sacn_interface);
-        let mut seen = BTreeSet::new();
-        let mut fixtures = Vec::new();
-        for mut f in std::mem::take(&mut self.fixtures).into_iter().rev() {
-            trim_in_place(&mut f.name);
-            if f.name.is_empty() || !seen.insert(f.name.clone()) {
-                continue;
-            }
+        self.fixtures = unique_names(std::mem::take(&mut self.fixtures));
+        for f in &mut self.fixtures {
             let range = f.protocol.min_universe()..=f.protocol.max_universe();
             let mut universes = Vec::new();
-            for u in f.universes {
+            for &u in &f.universes {
                 if range.contains(&u) && !universes.contains(&u) {
                     universes.push(u);
                 }
@@ -132,10 +203,17 @@ impl Settings {
             f.channels_per_led = f
                 .channels_per_led
                 .max(min_channels_per_led(f.color_at, f.dimmer_at));
-            fixtures.push(f);
         }
-        fixtures.reverse();
-        self.fixtures = fixtures;
+        self.outputs = unique_names(std::mem::take(&mut self.outputs));
+        for o in &mut self.outputs {
+            trim_in_place(&mut o.target);
+            o.leds = o.leds.clamp(1, MAX_OUTPUT_LEDS);
+            o.universe = o.universe.min(Protocol::Artnet.max_universe());
+            o.dmx_start = o.dmx_start.max(1);
+            o.color_at = o.color_at.max(1);
+            o.dimmer_at = o.dimmer_at.filter(|d| *d > 0);
+            o.channels_per_led = o.stride();
+        }
         self
     }
 
@@ -145,37 +223,37 @@ impl Settings {
 
     /// Adds `fixture`, or replaces the one with the same name (or `replacing`'s, on a rename).
     pub fn upsert_fixture(&mut self, replacing: Option<&str>, fixture: Fixture) {
-        let position = |name: &str| self.fixtures.iter().position(|f| f.name == name);
-        let at = replacing
-            .and_then(position)
-            .or_else(|| position(&fixture.name));
-        let name = fixture.name.clone();
-        let keep = if let Some(i) = at {
-            self.fixtures[i] = fixture;
-            i
-        } else {
-            self.fixtures.push(fixture);
-            self.fixtures.len() - 1
-        };
-        // Renaming onto another fixture's name replaces that fixture.
-        let mut i = 0;
-        self.fixtures.retain(|f| {
-            let kept = i == keep || f.name != name;
-            i += 1;
-            kept
-        });
+        upsert(&mut self.fixtures, replacing, fixture);
     }
 
     /// Removes a fixture; false if there was none.
     pub fn remove_fixture(&mut self, name: &str) -> bool {
-        let before = self.fixtures.len();
-        self.fixtures.retain(|f| f.name != name);
-        self.fixtures.len() != before
+        remove(&mut self.fixtures, name)
     }
 
     pub fn set_fixture_enabled(&mut self, name: &str, enabled: bool) {
         if let Some(f) = self.fixtures.iter_mut().find(|f| f.name == name) {
             f.enabled = enabled;
+        }
+    }
+
+    pub fn output(&self, name: &str) -> Option<&OutputDevice> {
+        self.outputs.iter().find(|o| o.name == name)
+    }
+
+    /// Adds an output device, or replaces the one with its name (or `replacing`'s).
+    pub fn upsert_output(&mut self, replacing: Option<&str>, output: OutputDevice) {
+        upsert(&mut self.outputs, replacing, output);
+    }
+
+    /// Removes an output device; false if there was none.
+    pub fn remove_output(&mut self, name: &str) -> bool {
+        remove(&mut self.outputs, name)
+    }
+
+    pub fn set_output_enabled(&mut self, name: &str, enabled: bool) {
+        if let Some(o) = self.outputs.iter_mut().find(|o| o.name == name) {
+            o.enabled = enabled;
         }
     }
 

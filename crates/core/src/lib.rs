@@ -10,7 +10,11 @@ pub mod e131;
 pub mod engine;
 pub mod fixture;
 pub mod input;
+pub mod output;
+pub mod sender;
 
 pub use dmx::{Protocol, UniverseId};
 pub use engine::{ArtnetConfig, Config, Engine, Output, SacnConfig, Status};
 pub use fixture::{ColorOrder, Compiled, Fixture, Mapping, Pixel, Rgb, Target};
+pub use output::OutputDevice;
+pub use sender::{SendStatus, Sender};

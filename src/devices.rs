@@ -6,11 +6,12 @@ use openrgb_plugin::Controller;
 /// OpenRGB's mode for software-driven colours.
 pub const DIRECT: &str = "Direct";
 
-/// Devices a fixture can drive: visible ones with LEDs, in OpenRGB's order.
+/// Devices a fixture can drive: visible ones with LEDs, in OpenRGB's order. The plugin's own
+/// output devices are left out: DMX in painting a device that sends DMX out could feed back.
 pub fn choices(controllers: Vec<Controller>) -> Vec<Controller> {
     controllers
         .into_iter()
-        .filter(|c| !c.hidden && c.leds > 0)
+        .filter(|c| !c.hidden && !c.own && c.leds > 0)
         .collect()
 }
 

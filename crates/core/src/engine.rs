@@ -9,7 +9,7 @@ use crate::fixture::{Compiled, Rgb};
 use crate::input::Sink;
 use crate::{artnet, e131};
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -162,9 +162,15 @@ impl std::fmt::Debug for Engine {
 
 impl Engine {
     /// Opens the inputs in `config` and starts writing `fixtures` to `output`. Inputs that
-    /// cannot be opened are reported in [`Status::errors`]; the rest run anyway.
+    /// cannot be opened are reported in [`Status::errors`]; the rest run anyway. Art-Net from
+    /// local UDP port `own_port` (this plugin's sender; 0 for none) is ignored.
     #[must_use]
-    pub fn start(config: &Config, fixtures: Vec<Compiled>, output: Box<dyn Output>) -> Self {
+    pub fn start(
+        config: &Config,
+        fixtures: Vec<Compiled>,
+        output: Box<dyn Output>,
+        own_port: Arc<AtomicU16>,
+    ) -> Self {
         let written = vec![None; fixtures.len()];
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -185,7 +191,7 @@ impl Engine {
         };
         let mut listening = Vec::new();
         if let Some(a) = &config.artnet {
-            engine.start_artnet(a, &mut listening);
+            engine.start_artnet(a, &mut listening, own_port);
         }
         if let Some(s) = &config.sacn {
             engine.start_sacn(s, &mut listening);
@@ -198,13 +204,18 @@ impl Engine {
         engine
     }
 
-    fn start_artnet(&mut self, config: &ArtnetConfig, listening: &mut Vec<String>) {
+    fn start_artnet(
+        &mut self,
+        config: &ArtnetConfig,
+        listening: &mut Vec<String>,
+        own_port: Arc<AtomicU16>,
+    ) {
         match artnet::bind(config.port) {
             Ok(socket) => {
                 listening.push(format!("Art-Net on UDP port {}", config.port));
                 let shared = self.shared.clone();
                 self.spawn("artnet-input", move || {
-                    artnet::run(&socket, shared.as_ref(), &shared.stop);
+                    artnet::run(&socket, shared.as_ref(), &shared.stop, &own_port);
                 });
             }
             Err(e) => self.shared.error(format!(
@@ -423,7 +434,11 @@ mod tests {
             sacn: None,
             max_fps: MAX_FPS,
         };
-        (Engine::start(&config, fixtures, Box::new(Recorder(tx))), rx)
+        let own = Arc::new(AtomicU16::new(0));
+        (
+            Engine::start(&config, fixtures, Box::new(Recorder(tx)), own),
+            rx,
+        )
     }
 
     /// The next LED writes and flushes, skipping status reports.
@@ -510,14 +525,17 @@ mod tests {
         engine.sink().dmx(ART0, &[1, 2, 4]);
         engine.sink().error("boom".into());
         engine.sink().error("boom".into());
+        // The first report comes at once and may fall between the two packets: add them up.
+        let mut packets = 0;
         let status = loop {
-            if let Call::Status(s) = rx.recv_timeout(Duration::from_secs(3)).unwrap()
-                && s.packets_per_second > 0
-            {
-                break s;
+            if let Call::Status(s) = rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+                packets += s.packets_per_second;
+                if packets >= 2 {
+                    break s;
+                }
             }
         };
-        assert_eq!(status.packets_per_second, 2);
+        assert_eq!(packets, 2);
         assert_eq!(status.errors, ["boom"]);
         assert_eq!(status.universes[0].id, ART0);
         assert_eq!(status.universes[0].head, [1, 2, 4]);
@@ -542,10 +560,19 @@ mod tests {
         let port = socket.local_addr().unwrap().port();
         let (engine, rx) = start(false, vec![fixture("a", 1, 0, 1)]);
         next_writes(&rx);
+        // Frames from the plugin's own sender port are not input.
+        let own_sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let own = Arc::new(AtomicU16::new(own_sender.local_addr().unwrap().port()));
         let shared = engine.shared.clone();
         let input = std::thread::spawn(move || {
-            artnet::run(&socket, shared.as_ref(), &shared.stop);
+            artnet::run(&socket, shared.as_ref(), &shared.stop, &own);
         });
+        own_sender
+            .send_to(
+                &artnet::tests::art_dmx(0, &[1, 1, 1, 0]),
+                ("127.0.0.1", port),
+            )
+            .unwrap();
         let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         sender
             .send_to(
@@ -553,6 +580,7 @@ mod tests {
                 ("127.0.0.1", port),
             )
             .unwrap();
+        // Only the second frame arrives: the first write is 7, 8, 9, never 1, 1, 1.
         assert_eq!(
             next_writes(&rx),
             [Call::Set(1, 0, vec![rgb(7, 8, 9)]), Call::Flush(1)]

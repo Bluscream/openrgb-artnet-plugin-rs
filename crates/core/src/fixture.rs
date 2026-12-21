@@ -66,6 +66,18 @@ impl ColorOrder {
         }
     }
 
+    /// The three channel values that send `c` in this order (the inverse of
+    /// [`ColorOrder::apply`]).
+    #[must_use]
+    pub const fn encode(self, c: Rgb) -> [u8; 3] {
+        let [r, g, b] = self.positions();
+        let mut values = [0; 3];
+        values[r] = c.r;
+        values[g] = c.g;
+        values[b] = c.b;
+        values
+    }
+
     /// The colour three channel values in this order describe.
     #[must_use]
     pub const fn apply(self, values: [u8; 3]) -> Rgb {

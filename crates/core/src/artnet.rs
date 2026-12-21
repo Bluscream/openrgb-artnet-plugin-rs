@@ -6,7 +6,7 @@ use artnet_protocol::ArtCommand;
 use socket2::{Domain, Socket, Type};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 /// Art-Net's UDP port.
 pub const DEFAULT_PORT: u16 = 6454;
@@ -62,12 +62,15 @@ pub fn bind(port: u16) -> io::Result<UdpSocket> {
     Ok(socket)
 }
 
-/// Receives until `stop` is set, handing frames and syncs to `sink`.
-pub fn run(socket: &UdpSocket, sink: &dyn Sink, stop: &AtomicBool) {
+/// Receives until `stop` is set, handing frames and syncs to `sink`. Datagrams from local UDP
+/// port `own` (this plugin's own sender, whose broadcasts come back to this PC; 0 for none)
+/// are skipped.
+pub fn run(socket: &UdpSocket, sink: &dyn Sink, stop: &AtomicBool, own: &AtomicU16) {
     // Largest ArtDmx: 18-byte header + 512 channels.
     let mut buf = [0u8; 1024];
     while !stop.load(Ordering::Relaxed) {
         match socket.recv_from(&mut buf) {
+            Ok((_, from)) if is_own(from, own) => {}
             Ok((n, _)) => match parse(&buf[..n]) {
                 Some(Packet::Dmx { universe, data }) => sink.dmx(
                     UniverseId {
@@ -88,6 +91,17 @@ pub fn run(socket: &UdpSocket, sink: &dyn Sink, stop: &AtomicBool) {
             }
         }
     }
+}
+
+/// Whether a datagram came from this plugin's own sender: from its local port and from an
+/// address of this PC (one this PC can bind to).
+fn is_own(from: SocketAddr, own: &AtomicU16) -> bool {
+    let port = own.load(Ordering::Relaxed);
+    port != 0 && from.port() == port && is_local(from.ip())
+}
+
+fn is_local(ip: std::net::IpAddr) -> bool {
+    ip.is_loopback() || UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok()
 }
 
 #[cfg(test)]

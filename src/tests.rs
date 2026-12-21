@@ -12,7 +12,16 @@ struct Fake {
     ui: Mutex<Vec<String>>,
     modes: Mutex<Vec<(u64, String)>>,
     leds: Mutex<Vec<(u64, u32, Vec<u32>)>>,
+    /// Devices the plugin created: (rust id, spec JSON).
+    created: Mutex<Vec<(u64, String)>>,
+    /// Host ids of removed devices.
+    removed: Mutex<Vec<u64>>,
+    /// What every created device reports as its colours.
+    device_colors: Mutex<Vec<u32>>,
 }
+
+/// Host ids handed out for created devices: the rust id plus this.
+const HOST_ID_OFFSET: u64 = 1000;
 
 struct FakeBackend(Arc<Fake>);
 
@@ -30,13 +39,20 @@ impl Backend for FakeBackend {
     fn set_settings(&self, json: &str) {
         json.clone_into(&mut self.0.settings.lock().unwrap());
     }
-    fn device_create(&self, _: &str, _: u64) -> Option<u64> {
-        None
+    fn device_create(&self, spec: &str, rust_id: u64) -> Option<u64> {
+        self.0
+            .created
+            .lock()
+            .unwrap()
+            .push((rust_id, spec.to_owned()));
+        Some(rust_id + HOST_ID_OFFSET)
     }
     fn device_update(&self, _: u64, _: &str) {}
-    fn device_remove(&self, _: u64) {}
+    fn device_remove(&self, id: u64) {
+        self.0.removed.lock().unwrap().push(id);
+    }
     fn device_colors(&self, _: u64) -> Vec<u32> {
-        Vec::new()
+        self.0.device_colors.lock().unwrap().clone()
     }
     fn device_set_colors(&self, _: u64, _: &[u32]) {}
     fn ui_update(&self, json: &str) {
@@ -278,9 +294,138 @@ fn splitters_and_inputs_are_saved() {
     assert!(text.contains("Paused"), "{text}");
     assert!(text.contains("is not an IPv4 address"), "{text}");
 
+    plugin.on_ui_event(event(
+        out_tab::OUT_COLUMNS,
+        "resized",
+        &json!({"value": [350, 700]}),
+    ));
+    assert_eq!(stored(&fake)["out_columns"], json!([350, 700]));
+
     let form = serde_json::to_value(plugin.ui().unwrap()).unwrap();
-    assert_eq!(form["items"][0]["sizes"], json!([400, 900]));
-    assert_eq!(form["items"][0]["items"][1]["sizes"], json!([200, 300]));
+    let pages = &form["items"][0]["pages"];
+    let input = &pages[0]["items"][0];
+    assert_eq!(input["sizes"], json!([400, 900]));
+    assert_eq!(input["items"][1]["sizes"], json!([200, 300]));
+    assert_eq!(pages[1]["title"], "DMX out");
+    assert_eq!(pages[1]["items"][0]["sizes"], json!([350, 700]));
+    plugin.unload();
+}
+
+/// The grandMA2 par as an output device, sent to a socket of this test.
+fn par_values(port: u16) -> Value {
+    json!({"out_name": "Par", "out_leds": 2, "out_target": format!("127.0.0.1:{port}"),
+           "out_universe": 3, "out_start": 1, "out_stride": 5, "out_color_at": 2,
+           "out_dimmer_at": 1, "out_others": 255, "out_order": 0})
+}
+
+#[test]
+fn output_devices_appear_in_openrgb_and_send_their_colours() {
+    let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    rx.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let port = rx.local_addr().unwrap().port();
+    let (plugin, fake) = loaded();
+    plugin.on_ui_event(event(
+        out_tab::OUT_SAVE,
+        "clicked",
+        &json!({"values": par_values(port)}),
+    ));
+    assert!(ui(&fake).contains(r#"Saved \"Par\"."#), "{}", ui(&fake));
+    let s = stored(&fake);
+    assert_eq!(s["outputs"][0]["name"], "Par");
+    assert_eq!(s["outputs"][0]["dimmer_at"], 1);
+    let created = fake.created.lock().unwrap().clone();
+    assert_eq!(created.len(), 1);
+    assert!(
+        created[0].1.contains(r#""serial":"artnet-out:Par""#),
+        "{}",
+        created[0].1
+    );
+
+    // OpenRGB (an effect, a profile, another plugin) sets the two LEDs.
+    *fake.device_colors.lock().unwrap() = vec![
+        Color::new(10, 20, 30).to_openrgb(),
+        Color::new(40, 50, 60).to_openrgb(),
+    ];
+    let host = plugin.state().host.clone().unwrap();
+    host.device_changed(created[0].0);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut buf = [0u8; 1024];
+    loop {
+        let (n, _) = rx.recv_from(&mut buf).unwrap();
+        let Some(artnet_core::artnet::Packet::Dmx { universe, data }) =
+            artnet_core::artnet::parse(&buf[..n])
+        else {
+            continue;
+        };
+        assert_eq!(universe, 3);
+        // Dimmer, R, G, B, shutter for each par.
+        if data[..10] == [255, 10, 20, 30, 255, 255, 40, 50, 60, 255] {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "colours never sent: {:?}",
+            &data[..10]
+        );
+    }
+
+    // Unticking removes the device from OpenRGB.
+    plugin.on_ui_event(event(
+        out_tab::OUTPUTS,
+        "toggled",
+        &json!({"key": "Par", "checked": false}),
+    ));
+    assert_eq!(
+        *fake.removed.lock().unwrap(),
+        [created[0].0 + HOST_ID_OFFSET]
+    );
+    assert_eq!(stored(&fake)["outputs"][0]["enabled"], false);
+    plugin.unload();
+}
+
+#[test]
+fn output_editor_refuses_bad_input_and_loads_devices() {
+    let (plugin, fake) = loaded();
+    let mut values = par_values(6454);
+    values["out_dimmer_at"] = json!(2);
+    plugin.on_ui_event(event(
+        out_tab::OUT_SAVE,
+        "clicked",
+        &json!({"values": values}),
+    ));
+    let mut values = par_values(6454);
+    values["out_target"] = json!("two words");
+    plugin.on_ui_event(event(
+        out_tab::OUT_SAVE,
+        "clicked",
+        &json!({"values": values}),
+    ));
+    let text = ui(&fake);
+    assert!(text.contains("The dimmer cannot be one of the three colour channels."));
+    assert!(
+        text.contains(r#"\"two words\" is not an address."#),
+        "{text}"
+    );
+    assert_eq!(stored(&fake).get("outputs"), None, "nothing was saved");
+
+    plugin.on_ui_event(event(
+        out_tab::OUT_SAVE,
+        "clicked",
+        &json!({"values": par_values(6454)}),
+    ));
+    plugin.on_ui_event(event(out_tab::OUTPUTS, "clicked", &json!({"key": "Par"})));
+    assert!(
+        ui(&fake).contains(r#"{"id":"out_stride","value":5}"#),
+        "{}",
+        ui(&fake)
+    );
+    plugin.on_ui_event(event(
+        out_tab::OUT_REMOVE,
+        "clicked",
+        &json!({"values": {"out_name": "Par"}}),
+    ));
+    assert_eq!(stored(&fake)["outputs"], json!([]));
     plugin.unload();
 }
 

@@ -2,11 +2,12 @@
 //! monitor on the right, with draggable dividers.
 
 use crate::devices;
+use crate::out_tab;
 use crate::settings::{Settings, universes_text};
 use artnet_core::engine::{MAX_FPS, Status};
 use artnet_core::{ColorOrder, Fixture, Mapping, Pixel, Protocol};
 use openrgb_plugin::Controller;
-use openrgb_plugin::ui::{Combo, Form, Item, Panel, Row, Split, TextArea, Update};
+use openrgb_plugin::ui::{Combo, Form, Item, Page, Panel, Row, Split, Tabs, TextArea, Update};
 use serde_json::Value;
 use std::fmt::Write as _;
 use std::time::Duration;
@@ -44,6 +45,8 @@ pub const NOTES: &str = "notes";
 pub const LIVE: &str = "live";
 pub const UNIVERSES: &str = "universes";
 
+/// The "DMX in" / "DMX out" pages.
+pub const PAGES: &str = "pages";
 /// Splitter between the left column and the tables.
 pub const COLUMNS: &str = "columns";
 /// Splitter between the fixture list and the live monitor.
@@ -54,12 +57,12 @@ const MIN_ROWS: [u32; 2] = [110, 110];
 /// Highest DMX start channel: the last channel of 64 universes.
 const MAX_START: i64 = 512 * 64;
 /// Most channels one LED can take: a whole universe.
-const MAX_PER_LED: i64 = 512;
+pub(crate) const MAX_PER_LED: i64 = 512;
 
 /// The first device entry, for "no device chosen".
 const NO_DEVICE: &str = "Choose a device";
 
-fn check(id: &str, label: &str, value: bool, tooltip: &str) -> Item {
+pub(crate) fn check(id: &str, label: &str, value: bool, tooltip: &str) -> Item {
     Item::Check {
         id: id.into(),
         label: label.into(),
@@ -68,7 +71,7 @@ fn check(id: &str, label: &str, value: bool, tooltip: &str) -> Item {
     }
 }
 
-fn combo(id: &str, label: &str, options: Vec<String>, value: usize) -> Item {
+pub(crate) fn combo(id: &str, label: &str, options: Vec<String>, value: usize) -> Item {
     Item::Combo(Combo {
         id: id.into(),
         label: label.into(),
@@ -78,14 +81,14 @@ fn combo(id: &str, label: &str, options: Vec<String>, value: usize) -> Item {
     })
 }
 
-fn button(id: &str, label: &str) -> Item {
+pub(crate) fn button(id: &str, label: &str) -> Item {
     Item::Button {
         id: id.into(),
         label: label.into(),
     }
 }
 
-fn label(id: &str, text: &str) -> Item {
+pub(crate) fn label(id: &str, text: &str) -> Item {
     Item::Label {
         id: id.into(),
         text: text.into(),
@@ -230,13 +233,14 @@ fn fixture_group(choices: &[Controller]) -> Item {
                 stretch: true,
                 ..TextArea::default()
             }),
-            button(FX_FILL, "Fill the custom patch from the first channel"),
             Item::Panel(Panel {
                 horizontal: true,
                 items: vec![
                     button(FX_SAVE, "Save fixture"),
                     button(FX_REMOVE, "Remove"),
                     button(FX_NEW, "New"),
+                    // Writes the linear patch into the custom patch, to edit from there.
+                    button(FX_FILL, "Fill patch"),
                 ],
                 ..Panel::default()
             }),
@@ -262,7 +266,7 @@ fn channels_text(f: &Fixture) -> String {
 }
 
 /// A number field; `range` is (value, min, max).
-fn int(id: &str, label: &str, range: (i64, i64, i64), tooltip: &str) -> Item {
+pub(crate) fn int(id: &str, label: &str, range: (i64, i64, i64), tooltip: &str) -> Item {
     Item::Int {
         id: id.into(),
         label: label.into(),
@@ -348,7 +352,8 @@ fn live_group() -> Item {
     }
 }
 
-pub fn build(s: &Settings, choices: &[Controller]) -> Form {
+/// The "DMX in" page: inputs, fixture editor, fixture list and live monitor.
+fn input_page(s: &Settings, choices: &[Controller]) -> Item {
     let left = Item::Stack {
         stretch: false,
         items: vec![input_group(s), fixture_group(choices)],
@@ -361,15 +366,40 @@ pub fn build(s: &Settings, choices: &[Controller]) -> Form {
         &s.tab_rows,
         MIN_ROWS,
     );
+    Item::Split(Split::panes(
+        COLUMNS,
+        left,
+        Item::Split(right),
+        false,
+        &s.tab_columns,
+        MIN_COLUMNS,
+    ))
+}
+
+/// The whole tab: "DMX in" (OpenRGB devices follow incoming DMX) and "DMX out" (virtual
+/// devices sent out as Art-Net).
+pub fn build(s: &Settings, choices: &[Controller]) -> Form {
     Form {
-        items: vec![Item::Split(Split::panes(
-            COLUMNS,
-            left,
-            Item::Split(right),
-            false,
-            &s.tab_columns,
-            MIN_COLUMNS,
-        ))],
+        items: vec![Item::Tabs(Tabs {
+            id: PAGES.into(),
+            pages: vec![
+                Page {
+                    key: "in".into(),
+                    title: "DMX in".into(),
+                    items: vec![input_page(s, choices)],
+                    ..Page::default()
+                },
+                Page {
+                    key: "out".into(),
+                    title: "DMX out".into(),
+                    items: vec![out_tab::page(s)],
+                    ..Page::default()
+                },
+            ],
+            current: "in".into(),
+            stretch: true,
+            ..Tabs::default()
+        })],
     }
 }
 
