@@ -1,0 +1,21 @@
+[package]
+name = "openrgb-artnet-core"
+description = "DMX input (Art-Net, sACN) and fixture-to-LED mapping for openrgb-artnet-plugin-rs; no Qt, no OpenRGB"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+artnet_protocol = "0.4"
+sacn = "0.12"
+serde = { version = "1", features = ["derive"] }
+socket2 = "0.6"
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

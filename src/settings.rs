@@ -1,0 +1,347 @@
+//! Persisted settings, stored in `OpenRGB.json` under `ArtnetPlugin`.
+
+use artnet_core::engine::MAX_FPS;
+use artnet_core::{ArtnetConfig, Config, Fixture, Protocol, SacnConfig, artnet};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::net::Ipv4Addr;
+
+const DEFAULT_FPS: u32 = 30;
+
+// Each bool is an independent checkbox of the tab, stored as a JSON boolean; enums would only
+// rename them and change the stored format.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Drive the fixtures' LEDs at all; off leaves every device alone.
+    pub active: bool,
+    pub artnet: bool,
+    pub artnet_port: u16,
+    /// Show Art-Net frames only when `ArtSync` arrives.
+    pub artnet_sync: bool,
+    pub sacn: bool,
+    /// IPv4 address of the interface to receive sACN multicast on; empty for the default one.
+    pub sacn_interface: String,
+    /// Highest number of LED updates per second.
+    pub max_fps: u32,
+    pub fixtures: Vec<Fixture>,
+    /// Tab layout: widths of the settings column and the tables, as last dragged.
+    pub tab_columns: Vec<u32>,
+    /// Tab layout: heights of the Fixtures and Live panes, as last dragged.
+    pub tab_rows: Vec<u32>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            active: true,
+            artnet: true,
+            artnet_port: artnet::DEFAULT_PORT,
+            artnet_sync: false,
+            sacn: true,
+            sacn_interface: String::new(),
+            max_fps: DEFAULT_FPS,
+            fixtures: Vec::new(),
+            tab_columns: Vec::new(),
+            tab_rows: Vec::new(),
+        }
+    }
+}
+
+/// Parses a comma-separated universe list for `protocol`, keeping its order and dropping
+/// repeats.
+///
+/// # Errors
+/// A sentence for the tab naming the first entry that is not a valid universe.
+pub fn parse_universes(text: &str, protocol: Protocol) -> Result<Vec<u16>, String> {
+    let range = protocol.min_universe()..=protocol.max_universe();
+    let mut out = Vec::new();
+    for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        match part.parse::<u16>() {
+            Ok(u) if range.contains(&u) => {
+                if !out.contains(&u) {
+                    out.push(u);
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "\"{part}\" is not a {} universe ({}-{}).",
+                    protocol.label(),
+                    range.start(),
+                    range.end()
+                ));
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("Enter at least one universe.".into());
+    }
+    Ok(out)
+}
+
+/// Removes leading and trailing whitespace without reallocating.
+fn trim_in_place(s: &mut String) {
+    let end = s.trim_end().len();
+    s.truncate(end);
+    let start = s.len() - s.trim_start().len();
+    s.drain(..start);
+}
+
+/// Universes as the tab shows them: `0, 1`.
+pub fn universes_text(universes: &[u16]) -> String {
+    universes
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl Settings {
+    /// Clamps numbers, drops fixtures without a name (the last of a repeated name wins) and
+    /// universes outside their protocol's range.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.max_fps = self.max_fps.clamp(1, MAX_FPS);
+        if self.artnet_port == 0 {
+            self.artnet_port = artnet::DEFAULT_PORT;
+        }
+        trim_in_place(&mut self.sacn_interface);
+        let mut seen = BTreeSet::new();
+        let mut fixtures = Vec::new();
+        for mut f in std::mem::take(&mut self.fixtures).into_iter().rev() {
+            trim_in_place(&mut f.name);
+            if f.name.is_empty() || !seen.insert(f.name.clone()) {
+                continue;
+            }
+            let range = f.protocol.min_universe()..=f.protocol.max_universe();
+            let mut universes = Vec::new();
+            for u in f.universes {
+                if range.contains(&u) && !universes.contains(&u) {
+                    universes.push(u);
+                }
+            }
+            if universes.is_empty() {
+                universes.push(f.protocol.default_universe());
+            }
+            f.universes = universes;
+            f.dmx_start = f.dmx_start.max(1);
+            fixtures.push(f);
+        }
+        fixtures.reverse();
+        self.fixtures = fixtures;
+        self
+    }
+
+    pub fn fixture(&self, name: &str) -> Option<&Fixture> {
+        self.fixtures.iter().find(|f| f.name == name)
+    }
+
+    /// Adds `fixture`, or replaces the one with the same name (or `replacing`'s, on a rename).
+    pub fn upsert_fixture(&mut self, replacing: Option<&str>, fixture: Fixture) {
+        let position = |name: &str| self.fixtures.iter().position(|f| f.name == name);
+        let at = replacing
+            .and_then(position)
+            .or_else(|| position(&fixture.name));
+        let name = fixture.name.clone();
+        let keep = if let Some(i) = at {
+            self.fixtures[i] = fixture;
+            i
+        } else {
+            self.fixtures.push(fixture);
+            self.fixtures.len() - 1
+        };
+        // Renaming onto another fixture's name replaces that fixture.
+        let mut i = 0;
+        self.fixtures.retain(|f| {
+            let kept = i == keep || f.name != name;
+            i += 1;
+            kept
+        });
+    }
+
+    /// Removes a fixture; false if there was none.
+    pub fn remove_fixture(&mut self, name: &str) -> bool {
+        let before = self.fixtures.len();
+        self.fixtures.retain(|f| f.name != name);
+        self.fixtures.len() != before
+    }
+
+    pub fn set_fixture_enabled(&mut self, name: &str, enabled: bool) {
+        if let Some(f) = self.fixtures.iter_mut().find(|f| f.name == name) {
+            f.enabled = enabled;
+        }
+    }
+
+    /// The sACN interface; `Err` with a sentence when it is not an IPv4 address.
+    pub fn sacn_interface(&self) -> Result<Ipv4Addr, String> {
+        if self.sacn_interface.is_empty() {
+            return Ok(Ipv4Addr::UNSPECIFIED);
+        }
+        self.sacn_interface.parse().map_err(|_| {
+            format!(
+                "The sACN interface \"{}\" is not an IPv4 address; using the default interface.",
+                self.sacn_interface
+            )
+        })
+    }
+
+    /// What the engine should listen to: Art-Net if enabled, sACN if enabled and an enabled
+    /// fixture uses it (joining only those universes).
+    pub fn engine_config(&self) -> Config {
+        let mut sacn_universes = Vec::new();
+        for f in self
+            .fixtures
+            .iter()
+            .filter(|f| f.enabled && f.protocol == Protocol::Sacn)
+        {
+            for u in &f.universes {
+                if !sacn_universes.contains(u) {
+                    sacn_universes.push(*u);
+                }
+            }
+        }
+        sacn_universes.sort_unstable();
+        Config {
+            artnet: self.artnet.then_some(ArtnetConfig {
+                port: self.artnet_port,
+                wait_for_sync: self.artnet_sync,
+            }),
+            sacn: (self.sacn && !sacn_universes.is_empty()).then(|| SacnConfig {
+                interface: self.sacn_interface().unwrap_or(Ipv4Addr::UNSPECIFIED),
+                universes: sacn_universes,
+            }),
+            max_fps: self.max_fps,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fixture(name: &str, protocol: Protocol, universes: &[u16]) -> Fixture {
+        Fixture {
+            name: name.into(),
+            protocol,
+            universes: universes.to_vec(),
+            ..Fixture::default()
+        }
+    }
+
+    #[test]
+    fn universes_parse_per_protocol() {
+        assert_eq!(
+            parse_universes("0, 1,1 ,2", Protocol::Artnet),
+            Ok(vec![0, 1, 2])
+        );
+        assert_eq!(parse_universes("3,1", Protocol::Sacn), Ok(vec![3, 1]));
+        assert!(
+            parse_universes("0", Protocol::Sacn)
+                .unwrap_err()
+                .contains("\"0\" is not a sACN universe (1-63999)")
+        );
+        assert!(parse_universes("40000", Protocol::Artnet).is_err());
+        assert!(parse_universes("x", Protocol::Artnet).is_err());
+        assert_eq!(
+            parse_universes(" , ", Protocol::Artnet),
+            Err("Enter at least one universe.".into())
+        );
+        assert_eq!(universes_text(&[0, 1]), "0, 1");
+    }
+
+    #[test]
+    fn normalizing_cleans_stored_values() {
+        let s: Settings = serde_json::from_value(json!({
+            "max_fps": 0, "artnet_port": 0, "sacn_interface": " 10.0.0.2 ",
+            "fixtures": [
+                {"name": " A ", "universes": [0, 0, 40000], "dmx_start": 0},
+                {"name": ""},
+                {"name": "S", "protocol": "sacn", "universes": [0]},
+                {"name": "A", "dmx_start": 7}
+            ]
+        }))
+        .unwrap();
+        let s = s.normalized();
+        assert_eq!(s.max_fps, 1);
+        assert_eq!(s.artnet_port, 6454);
+        assert_eq!(s.sacn_interface, "10.0.0.2");
+        let names: Vec<_> = s.fixtures.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["S", "A"], "nameless dropped, the last \"A\" wins");
+        assert_eq!(s.fixtures[0].universes, [1], "sACN 0 is invalid: default");
+        assert_eq!(s.fixtures[1].dmx_start, 7);
+        assert_eq!(
+            serde_json::from_value::<Settings>(json!({})).unwrap(),
+            Settings::default()
+        );
+    }
+
+    #[test]
+    fn upsert_renames_and_replaces() {
+        let mut s = Settings::default();
+        s.upsert_fixture(None, fixture("A", Protocol::Artnet, &[0]));
+        s.upsert_fixture(None, fixture("B", Protocol::Artnet, &[1]));
+        s.upsert_fixture(None, fixture("A", Protocol::Artnet, &[5]));
+        assert_eq!(s.fixtures.len(), 2);
+        assert_eq!(s.fixture("A").unwrap().universes, [5], "same name replaces");
+
+        s.upsert_fixture(Some("A"), fixture("C", Protocol::Artnet, &[0]));
+        let names: Vec<_> = s.fixtures.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["C", "B"], "rename keeps the position");
+
+        s.upsert_fixture(Some("C"), fixture("B", Protocol::Artnet, &[9]));
+        assert_eq!(s.fixtures.len(), 1, "renaming onto B replaces B");
+        assert_eq!(s.fixture("B").unwrap().universes, [9]);
+
+        s.set_fixture_enabled("B", false);
+        assert!(!s.fixtures[0].enabled);
+        assert!(s.remove_fixture("B"));
+        assert!(!s.remove_fixture("B"));
+    }
+
+    #[test]
+    fn engine_config_joins_only_used_sacn_universes() {
+        let mut off = fixture("off", Protocol::Sacn, &[9]);
+        off.enabled = false;
+        let s = Settings {
+            artnet_sync: true,
+            sacn_interface: "not an address".into(),
+            fixtures: vec![
+                fixture("a", Protocol::Sacn, &[3, 1]),
+                fixture("b", Protocol::Sacn, &[1]),
+                fixture("c", Protocol::Artnet, &[2]),
+                off,
+            ],
+            ..Settings::default()
+        };
+        let c = s.engine_config();
+        assert_eq!(
+            c.artnet,
+            Some(ArtnetConfig {
+                port: 6454,
+                wait_for_sync: true
+            })
+        );
+        let sacn = c.sacn.unwrap();
+        assert_eq!(sacn.universes, [1, 3]);
+        assert_eq!(sacn.interface, Ipv4Addr::UNSPECIFIED);
+        assert!(
+            s.sacn_interface()
+                .unwrap_err()
+                .contains("not an IPv4 address")
+        );
+
+        let none = Settings {
+            sacn: true,
+            artnet: false,
+            ..Settings::default()
+        };
+        assert_eq!(none.engine_config().artnet, None);
+        assert_eq!(
+            none.engine_config().sacn,
+            None,
+            "no sACN fixture: no receiver"
+        );
+    }
+}
