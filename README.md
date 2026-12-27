@@ -1,6 +1,8 @@
 <p align="center">
   <a href="https://github.com/Bluscream/openrgb-artnet-plugin-rs/releases/latest"><img src="https://img.shields.io/github/v/release/Bluscream/openrgb-artnet-plugin-rs" alt="Latest release"></a>
+  <a href="https://github.com/Bluscream/openrgb-artnet-plugin-rs/releases"><img src="https://img.shields.io/github/downloads/Bluscream/openrgb-artnet-plugin-rs/total" alt="Downloads"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/Bluscream/openrgb-artnet-plugin-rs" alt="Licence"></a>
+  <a href="https://github.com/Bluscream/openrgb-artnet-plugin-rs/commits/main"><img src="https://img.shields.io/github/last-commit/Bluscream/openrgb-artnet-plugin-rs" alt="Last commit"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-2024_edition-CE422B?logo=rust" alt="Rust"></a>
   <a href="https://openrgb.org"><img src="https://img.shields.io/badge/OpenRGB_plugin_API-5-5B2C83" alt="OpenRGB plugin API 5"></a>
   <a href="#install"><img src="https://img.shields.io/badge/platform-Windows_x64_(Linux_pending)-0078D6" alt="Platform: Windows x64, Linux pending"></a>
@@ -24,7 +26,7 @@ second program, no web UI. It is a port of
 that talks to OpenRGB's SDK server.
 
 > [!NOTE]
-> This project was written largely by AI coding agents (Anthropic's Claude) under the maintainer's direction and review. It builds and runs as shown below, but expect rough edges; issues and reports are welcome.
+> This project was written largely by AI coding agents (Anthropic's Claude) under the maintainer's direction and review. It has unit tests and was run in a separate OpenRGB 1.1 on Windows with demo devices and DMX over loopback. It has not been tried with a real lighting console, Art-Net node or DMX light, so expect rough edges; issues and reports are welcome.
 
 <details><summary><b>Click to show the screenshots</b></summary>
 
@@ -78,7 +80,7 @@ Regenerate with `pwsh tools/screenshots.ps1 -ExtraPlugins <path to openrgb_kitch
   shutter). The grandMA2-style Dimmer, R, G, B, Shutter par is 5 per LED, colour from 2,
   dimmer at 1, other channels 255.
 - The target is the node's IP address (best), your network's broadcast address (e.g.
-  `192.168.2.255`), or a host name, each optionally with `:port`. Host names are looked up in
+  `192.168.1.255`), or a host name, each optionally with `:port`. Host names are looked up in
   the background and retried every 15 seconds until they resolve; IP addresses are used at
   once. An empty target sends to `255.255.255.255`, which Windows puts out on one network
   adapter only (possibly a VPN's): prefer the node's address or your network's broadcast
@@ -119,10 +121,37 @@ plugins folder (`%APPDATA%\OpenRGB\plugins`, elsewhere `$XDG_CONFIG_HOME/OpenRGB
 Options: `-PluginsDir <dir>` / `--plugins-dir <dir>`, `-Yes` / `--yes` (restart without asking),
 `-NoRestart` / `--no-restart`.
 
-Or by hand: copy `openrgb_artnet_plugin.dll` into the plugins folder and restart OpenRGB.
+Or by hand: download
+**[openrgb_artnet_plugin-windows-x64.zip](https://github.com/Bluscream/openrgb-artnet-plugin-rs/releases/latest/download/openrgb_artnet_plugin-windows-x64.zip)**,
+copy `openrgb_artnet_plugin.dll` into the plugins folder and restart OpenRGB.
 
 Needs OpenRGB **1.1** (plugin API 5). The release is built with Qt 6.8.3 and MSVC, like official
 OpenRGB 1.1 for Windows.
+
+## Settings
+
+Everything is set in the tab and stored in `OpenRGB.json` under `ArtnetPlugin`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `active` | `true` | drive the fixtures' LEDs; off leaves every device alone |
+| `artnet`, `artnet_port` | `true`, `6454` | receive Art-Net, and its UDP port |
+| `artnet_sync` | `false` | show Art-Net frames only when `ArtSync` arrives |
+| `sacn`, `sacn_interface` | `true`, empty | receive sACN, and the IPv4 address of the interface to do it on (empty: the default one) |
+| `max_fps` | `30` | most LED updates and output frames per second (1-120) |
+| `fixtures` | `[]` | the "DMX in" fixtures |
+| `outputs` | `[]` | the "DMX out" devices |
+
+The tab's column and row sizes are stored there too. Stored settings that cannot be read are copied
+to an `ArtnetPlugin-unreadable-<time>.json` file next to OpenRGB's configuration.
+
+## Limits
+
+- Not tried with real DMX hardware or a lighting console, only with test frames on one PC.
+- DMX out sends Art-Net only, not sACN.
+- Shutter and strobe channels are ignored on input; colours are 8-bit RGB (no white, amber or 16-bit
+  channels).
+- Windows x64 builds only. The Linux build is untested.
 
 ## Differences from artnet-to-openrgb
 

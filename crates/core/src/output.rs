@@ -240,8 +240,8 @@ mod tests {
     fn addresses_default_to_broadcast_and_port_6454() {
         let mut d = OutputDevice::default();
         assert_eq!(d.address(), Ok("255.255.255.255:6454".parse().unwrap()));
-        d.target = "192.168.2.50".into();
-        assert_eq!(d.address(), Ok("192.168.2.50:6454".parse().unwrap()));
+        d.target = "192.0.2.50".into();
+        assert_eq!(d.address(), Ok("192.0.2.50:6454".parse().unwrap()));
         d.target = "10.0.0.1:7000".into();
         assert_eq!(d.address(), Ok("10.0.0.1:7000".parse().unwrap()));
         d.target = "not an address".into();
@@ -249,10 +249,10 @@ mod tests {
         assert_eq!(d.literal_address(), None);
         d.target = "node.local".into();
         assert_eq!(d.literal_address(), None, "names need a lookup");
-        d.target = "192.168.2.255".into();
+        d.target = "192.168.1.255".into();
         assert_eq!(
             d.literal_address(),
-            Some("192.168.2.255:6454".parse().unwrap())
+            Some("192.168.1.255:6454".parse().unwrap())
         );
         d.target = String::new();
         assert_eq!(
